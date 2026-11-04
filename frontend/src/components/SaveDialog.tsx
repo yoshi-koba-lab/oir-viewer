@@ -11,6 +11,10 @@ import {
   type ExportJobProgress, type SaveRequest,
 } from '../utils/api';
 import { dirnameOf, stemOf, filenameProblem } from '../utils/paths';
+import {
+  SAVE_SCALEBAR_SIZE_DEFAULT, SAVE_SCALEBAR_SIZE_MAX, SAVE_SCALEBAR_SIZE_MIN,
+  defaultSaveScalebarUm, hexToRgb, saveScalebarPreview,
+} from '../utils/saveScalebar';
 
 interface Props {
   open: boolean;
@@ -18,6 +22,9 @@ interface Props {
 }
 
 type Format = 'tiff' | 'png' | 'jpeg';
+
+/** The last stroke/label size used, kept for the session; including the bar itself resets to on. */
+let rememberedScalebarSize = SAVE_SCALEBAR_SIZE_DEFAULT;
 
 /** Per-image channel export settings. null = let the backend resolve it. */
 interface ChannelSetting {
@@ -47,6 +54,8 @@ export function SaveDialog({ open, onClose }: Props) {
   const currentT = useImageStore((s) => s.currentT);
   const cropRect = useViewStore((s) => s.cropRect);
   const cropOwnerState = useViewStore((s) => s.cropOwner);
+  const scalebarColor = useViewStore((s) => s.scalebarColor);
+  const scalebarPos = useViewStore((s) => s.scalebarPos);
 
   const activeId = activeImageId ?? imageList.find((img) => img.active)?.id;
   const cropCurrent = !cropRect
@@ -80,6 +89,10 @@ export function SaveDialog({ open, onClose }: Props) {
   const [projMethod, setProjMethod] = useState<'max' | 'min' | 'avg'>('max');
   const [tFrom, setTFrom] = useState(1);
   const [tTo, setTTo] = useState(1);
+  /** Burn a scale bar into every saved file. On by default each time the dialog opens. */
+  const [includeScalebar, setIncludeScalebar] = useState(true);
+  const [scalebarUmInput, setScalebarUmInput] = useState('');
+  const [scalebarSize, setScalebarSize] = useState(SAVE_SCALEBAR_SIZE_DEFAULT);
   const [saving, setSaving] = useState(false);
   const [progress, setProgress] = useState<ExportJobProgress | null>(null);
   const saveRun = useRef(false);
@@ -115,6 +128,16 @@ export function SaveDialog({ open, onClose }: Props) {
     setZEdited(new Set());
     setTFrom(1);
     setTTo(metadata.num_t);
+    // The bar defaults to a round length near 20% of the saved image's width,
+    // or to the length typed into the on-screen scale bar when there is one.
+    setIncludeScalebar(true);
+    setScalebarSize(rememberedScalebarSize);
+    const view = useViewStore.getState();
+    const cropW = view.cropRect
+      && cropOwnerMatchesMetadata(view.cropOwner, activeId ?? null, metadata)
+      ? Math.round(view.cropRect.width) : metadata.width;
+    const seedUm = view.scalebarUm ?? defaultSaveScalebarUm(metadata.pixel_size_x, cropW);
+    setScalebarUmInput(seedUm ? String(seedUm) : '');
     setError('');
     setSuccessMsg('');
     setWarnMsg('');
@@ -137,6 +160,14 @@ export function SaveDialog({ open, onClose }: Props) {
   };
 
   if (!open || !metadata) return null;
+
+  const hasPhysicalScale = metadata.pixel_size_x > 0;
+  const outW = cropRect && cropCurrent ? Math.round(cropRect.width) : metadata.width;
+  const outH = cropRect && cropCurrent ? Math.round(cropRect.height) : metadata.height;
+  const scalebarUmValue = Number(scalebarUmInput);
+  const scalebarPreview = includeScalebar && hasPhysicalScale
+    ? saveScalebarPreview(scalebarUmValue, metadata.pixel_size_x, outW, outH, scalebarSize)
+    : null;
 
   const toggleChannel = (i: number) => {
     const next = new Set(selectedChannels);
@@ -261,6 +292,18 @@ export function SaveDialog({ open, onClose }: Props) {
       }
     }
 
+    if (includeScalebar) {
+      if (!hasPhysicalScale) {
+        setError('画素サイズが記録されていないため、スケールバーは入れられません。チェックを外してください。');
+        return;
+      }
+      if (scalebarPreview?.problem) {
+        setError(`スケールバー: ${scalebarPreview.problem}`);
+        return;
+      }
+      rememberedScalebarSize = scalebarSize;
+    }
+
     saveRun.current = true;
     const expectedRevisions = overwrite ? (conflict?.revisions ?? {}) : {};
     setError('');
@@ -316,6 +359,17 @@ export function SaveDialog({ open, onClose }: Props) {
         current_z: currentZ,
         current_t: currentT,
         bit_depth_output: bitDepth,
+        // The on-screen bar's colour and dragged position carry over; a crop
+        // changes the frame the position was relative to, so it falls back to
+        // the bottom-left corner of the crop.
+        scalebar: includeScalebar
+          ? {
+              um: scalebarUmValue,
+              color: hexToRgb(scalebarColor),
+              size: scalebarSize / 100,
+              pos: requestedCrop ? null : scalebarPos,
+            }
+          : null,
         crop: requestedCrop
           ? {
               x: Math.round(requestedCrop.x),
@@ -485,6 +539,74 @@ export function SaveDialog({ open, onClose }: Props) {
               <span className="text-[var(--text-secondary)]">— 合成画像 (additive blend)</span>
             </label>
           </div>
+        </Section>
+
+        {/* Scale bar */}
+        <Section title="スケールバー">
+          <label className="flex items-center gap-2 text-xs cursor-pointer">
+            <input
+              type="checkbox"
+              checked={includeScalebar && hasPhysicalScale}
+              disabled={!hasPhysicalScale}
+              onChange={(e) => setIncludeScalebar(e.target.checked)}
+              className="accent-[var(--accent)]"
+            />
+            <span className={hasPhysicalScale ? 'text-[var(--text-primary)]' : 'text-[var(--text-secondary)]'}>
+              保存画像にスケールバーを入れる
+            </span>
+          </label>
+          {!hasPhysicalScale ? (
+            <p className="text-[10px] text-amber-400 mt-1">
+              画素サイズ（µm/px）が記録されていないため、スケールバーは入れられません。
+            </p>
+          ) : includeScalebar && (
+            <div className="mt-2 flex flex-col gap-2">
+              <div className="flex items-center gap-2 text-xs">
+                <span className="text-[var(--text-secondary)]">長さ</span>
+                <input
+                  type="number"
+                  min={0}
+                  step={10}
+                  value={scalebarUmInput}
+                  onChange={(e) => setScalebarUmInput(e.target.value)}
+                  className="w-20 px-2 py-1 rounded bg-[var(--bg-primary)] border border-[var(--border)] text-[var(--text-primary)] text-right tabular-nums focus:outline-none focus:border-[var(--accent)]"
+                />
+                <span className="text-[var(--text-secondary)]">µm</span>
+                <span className="text-[var(--text-secondary)] ml-3">大きさ</span>
+                <input
+                  type="number"
+                  min={SAVE_SCALEBAR_SIZE_MIN}
+                  max={SAVE_SCALEBAR_SIZE_MAX}
+                  step={25}
+                  value={scalebarSize}
+                  onChange={(e) => setScalebarSize(Number(e.target.value))}
+                  className="w-16 px-2 py-1 rounded bg-[var(--bg-primary)] border border-[var(--border)] text-[var(--text-primary)] text-right tabular-nums focus:outline-none focus:border-[var(--accent)]"
+                  title="線の太さと文字の大きさ。100% が保存画像の幅に対する標準の大きさです"
+                />
+                <span className="text-[var(--text-secondary)]">%</span>
+              </div>
+              <div className="flex items-center gap-2 text-[10px] text-[var(--text-secondary)]">
+                <span>色</span>
+                <span
+                  className="inline-block w-3 h-3 rounded-full border border-white/25"
+                  style={{ backgroundColor: scalebarColor }}
+                />
+                <span>
+                  画面のスケールバー設定に従います
+                  {scalebarPos && !(cropRect && cropCurrent) ? '。位置も画面で動かした場所になります' : '。左下に入ります'}
+                </span>
+              </div>
+              {scalebarPreview && (scalebarPreview.problem ? (
+                <p className="text-[10px] text-red-400">{scalebarPreview.problem}</p>
+              ) : (
+                <p className="text-[10px] text-[var(--text-secondary)] leading-relaxed">
+                  バーの長さ ≈ {Math.round(scalebarPreview.barPx)} px（保存画像幅 {outW} px の
+                  {' '}{Math.round(scalebarPreview.fraction * 100)}%）。線と文字は保存画像の幅に合わせて
+                  拡大されます{selectedImages.size > 1 ? '。複数画像では各画像の画素サイズで同じ長さ（µm）を描きます' : ''}。
+                </p>
+              ))}
+            </div>
+          )}
         </Section>
 
         {/* Channels */}

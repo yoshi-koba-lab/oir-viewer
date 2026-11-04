@@ -547,6 +547,17 @@ export async function chooseFolder(): Promise<ChooseFolderResponse> {
   return getJson<ChooseFolderResponse>('/api/choose-folder', 'フォルダ選択ダイアログを開けません');
 }
 
+/** A calibrated scale bar burned into every file of a 2D export. */
+export interface SaveScalebarRequest {
+  /** Physical length in µm. */
+  um: number;
+  color: [number, number, number];
+  /** Multiplier on the figure-convention stroke/label size (1 = Plate PDF cell). */
+  size: number;
+  /** Left end and baseline as fractions of the output image; null = bottom-left. */
+  pos: { fx: number; fy: number } | null;
+}
+
 export interface SaveRequest {
   output_dir: string;
   /** Stem to save under. Empty keeps each image's own filename. */
@@ -570,6 +581,8 @@ export interface SaveRequest {
   projection_method: 'max' | 'min' | 'avg';
   t_from: number;
   t_to: number;
+  /** Burn a scale bar into every saved file; omitted or null saves bare pixels. */
+  scalebar?: SaveScalebarRequest | null;
   current_z: number;
   current_t: number;
   bit_depth_output: string;

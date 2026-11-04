@@ -342,6 +342,7 @@ def _selftest_session() -> int:
             or view_settings.selftest()
             or selftest_orientation()
             or _selftest_image_order()
+            or _selftest_save_scalebar()
             or _selftest_view_settings_api())
 
 
@@ -4028,6 +4029,134 @@ def apply_projection(req: ProjectionRequest):
                     pass
 
 
+def _selftest_save_scalebar() -> int:
+    """Prove a saved 2D export carries the bar the user asked for, and nothing
+    else changes: label parity with the screen, placement, 8/16-bit, refusals
+    before any pixel is read."""
+    global images, active_id, _lru
+    import tempfile
+
+    class _CountingReader(ImageReader):
+        def __init__(self, meta: ImageMetadata, plane: np.ndarray):
+            super().__init__()
+            self.metadata = meta
+            self.data = plane.reshape(1, 1, 1, *plane.shape)
+            self._metadata_authoritative = True
+            self.slice_calls = 0
+
+        def get_slice(self, c: int, z: int, t: int) -> np.ndarray:
+            self.slice_calls += 1
+            return super().get_slice(c, z, t)
+
+    saved_images, saved_active, saved_lru = images, active_id, _lru
+    try:
+        for um, label in ((100, "100 µm"), (12.5, "12.5 µm"), (1000, "1 mm"),
+                          (2500, "2.5 mm"), (0.5, "500 nm")):
+            if _format_um(um) != label:
+                raise AssertionError(f"label for {um} µm is {_format_um(um)!r}, screen shows {label!r}")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp, "bar-source.oir")
+            source.write_bytes(b"bar source")
+            state = snapshot_source(source)
+            w, h = 200, 120
+            meta = ImageMetadata(
+                filename=source.name, source_path=str(source),
+                source_identity=state.identity, source_revision=state.revision,
+                num_channels=1, num_z=1, num_t=1, width=w, height=h,
+                pixel_size_x=0.5, pixel_size_y=0.5, channel_names=["signal"],
+            )
+            # A flat mid-grey plane: value 2 of a 0..4 window renders as one grey
+            # (127 — the renderer truncates), so the bar (255), its outline (0)
+            # and untouched pixels are three distinct values.
+            reader = _CountingReader(meta, np.full((h, w), 2, dtype=np.uint16))
+            images, active_id, _lru = {"bar": reader}, "bar", []
+            common = dict(
+                output_dir=tmp, image_ids=["bar"], channels=[0],
+                channel_colors=[[255, 255, 255]], channel_mins=[0], channel_maxs=[4],
+                save_separate=False, save_merge=True, z_mode="current",
+            )
+            from PIL import Image as PILImage
+
+            def saved_pixels(name: str) -> np.ndarray:
+                with PILImage.open(Path(tmp, name)) as image:
+                    return np.asarray(image.convert("RGB"))
+
+            bare = save_images(SaveRequest(**common, basename="bare", format="png"))
+            bare_px = saved_pixels("bare_merge.png")
+            grey = int(bare_px[0, 0, 0])
+            if (not isinstance(bare, dict) or bare_px.min() != grey or bare_px.max() != grey
+                    or grey in (0, 255)):
+                raise AssertionError("a save without a scale bar is not a flat grey plane")
+
+            # 20 µm at 0.5 µm/px is a 40 px bar in the bottom-left corner.
+            plan = _plan_scalebar(ScalebarRequest(um=20), 0.5, w, h, "probe")
+            drawn = save_images(SaveRequest(
+                **common, basename="bar", format="png", scalebar=ScalebarRequest(um=20),
+            ))
+            px = saved_pixels("bar_merge.png")
+            pad, bar_px = plan["pad"], plan["bar_px"]
+            y = h - pad
+            seg = px[y - plan["outline"]:y + plan["outline"] + 1, pad:pad + int(bar_px), 0]
+            if (not isinstance(drawn, dict) or bar_px != 40
+                    or seg.max() != 255 or seg.min() != 0
+                    or px[: h // 2, w // 2:, :].min() != grey or px[: h // 2, w // 2:, :].max() != grey):
+                raise AssertionError("the scale bar was not drawn where planned, or touched other pixels")
+            white = int((seg == 255).sum())
+            if not (plan["thickness"] * bar_px * 0.8 <= white <= (plan["thickness"] + 1) * bar_px * 1.2):
+                raise AssertionError(f"bar thickness off: {white} white pixels for a {bar_px} px bar")
+            text_band = px[y - plan["block_h"]:y - plan["outline"], pad:pad + plan["label_w"], 0]
+            if text_band.size == 0 or (text_band != grey).sum() == 0:
+                raise AssertionError("the label was not drawn above the bar")
+
+            moved = save_images(SaveRequest(
+                **common, basename="moved", format="png",
+                scalebar=ScalebarRequest(um=20, pos={"fx": 0.5, "fy": 0.5}),
+            ))
+            mp = saved_pixels("moved_merge.png")
+            if (not isinstance(moved, dict)
+                    or (mp[h // 2 - 4:h // 2 + 4, w // 2 - 2:w // 2 + 44, 0] == 255).sum() == 0
+                    or (mp[y - 4:y + 4, pad:pad + 40, 0] != grey).any()):
+                raise AssertionError("a positioned scale bar did not move with its position")
+
+            import tifffile
+            tiff = save_images(SaveRequest(
+                **common, basename="deep", format="tiff", bit_depth_output="16",
+                scalebar=ScalebarRequest(um=20),
+            ))
+            deep = np.asarray(tifffile.imread(Path(tmp, "deep_merge.tif")))
+            if (not isinstance(tiff, dict) or deep.dtype != np.uint16
+                    or deep[y - 4:y + 4, pad:pad + 40, 0].max() != 65535
+                    or deep[: h // 2, w // 2:, 0].min() != deep[: h // 2, w // 2:, 0].max()):
+                raise AssertionError("the 16-bit TIFF did not carry a full-scale bar")
+
+            reader.slice_calls = 0
+            too_long = save_images(SaveRequest(
+                **common, basename="long", format="png", scalebar=ScalebarRequest(um=200),
+            ))
+            body = json.loads(too_long.body) if isinstance(too_long, JSONResponse) else {}
+            if (not isinstance(too_long, JSONResponse) or too_long.status_code != 400
+                    or "収まりません" not in body.get("error", "") or reader.slice_calls
+                    or Path(tmp, "long_merge.png").exists()):
+                raise AssertionError("an over-long bar was not refused before pixels were read")
+            meta.pixel_size_x = 0.0
+            no_scale = save_images(SaveRequest(
+                **common, basename="noscale", format="png", scalebar=ScalebarRequest(um=20),
+            ))
+            body = json.loads(no_scale.body) if isinstance(no_scale, JSONResponse) else {}
+            if (not isinstance(no_scale, JSONResponse) or no_scale.status_code != 400
+                    or "画素サイズ" not in body.get("error", "") or reader.slice_calls
+                    or Path(tmp, "noscale_merge.png").exists()):
+                raise AssertionError("an uncalibrated image accepted a scale bar")
+    except Exception as e:
+        print(f"selftest FAILED: save scale bar -> {type(e).__name__}: {e}", flush=True)
+        return 20
+    finally:
+        images, active_id, _lru = saved_images, saved_active, saved_lru
+    print("selftest: save scale bar OK (label parity, placement, 8/16-bit, refusals pre-pixel)", flush=True)
+    return 0
+
+
 def _selftest_export_targets() -> int:
     """Prove export refusals happen before pixels are read or files are changed."""
     global images, active_id, _lru, APP_DIR, SESSION_FILE
@@ -5015,6 +5144,20 @@ class ChannelSetting(BaseModel):
     max: float | None = None
 
 
+class ScalebarRequest(BaseModel):
+    """A scale bar burned into every file of a 2D export."""
+    #: Physical length in µm. Explicit on purpose: the dialog prefills a round
+    #: default for the active image, and the backend never guesses one.
+    um: float
+    color: list[int] = [255, 255, 255]
+    #: Multiplier on the figure-convention stroke and label size, where 1.0 is
+    #: what a Plate PDF cell of the same width uses.
+    size: float = 1.0
+    #: Left end and baseline as fractions of the output image ({fx, fy});
+    #: None is the bottom-left corner.
+    pos: dict | None = None
+
+
 class SaveRequest(BaseModel):
     output_dir: str                # destination folder
     image_ids: list[str]           # which images to save
@@ -5049,6 +5192,8 @@ class SaveRequest(BaseModel):
     #: Optional source-pixel rectangle applied to every selected image.
     crop: CropRectRequest | None = None
     bit_depth_output: str = "16"   # "8" or "16" (16 only for TIFF)
+    #: Burn a calibrated scale bar into every saved file. None saves bare pixels.
+    scalebar: ScalebarRequest | None = None
 
 
 @app.post("/api/save/jobs")
@@ -5300,6 +5445,153 @@ def _assert_saved_image(path: str, expected: np.ndarray, fmt: str) -> None:
         raise ValueError("JPEG保存画像を再読込できませんでした。元の保存先は変更していません。")
 
 
+def _format_um(um: float) -> str:
+    """The label the viewer shows on screen (frontend formatUm), so the saved
+    bar reads exactly like the one the user looked at."""
+    if not um > 0:
+        return ""
+    if um >= 1000:
+        mm = um / 1000
+        return f"{mm:.0f} mm" if um % 1000 == 0 else f"{mm:.1f} mm"
+    if um >= 1:
+        return f"{um:g} µm" if float(um).is_integer() else f"{um:.1f} µm"
+    return f"{um * 1000:.0f} nm"
+
+
+_SCALEBAR_SIZE_RANGE = (0.25, 4.0)
+_scalebar_font_name: tuple[str | None] | None = None
+
+
+def _scalebar_font(px: int):
+    """The figure font at `px`, resolved once per process like the plate renderer."""
+    global _scalebar_font_name
+    from PIL import ImageFont
+    if _scalebar_font_name is None:
+        _scalebar_font_name = (plate.resolve_font_name()[0],)
+    name = _scalebar_font_name[0]
+    if name:
+        try:
+            return ImageFont.truetype(name, px)
+        except OSError:
+            pass
+    return ImageFont.load_default(px)
+
+
+def _plan_scalebar(req: ScalebarRequest, pixel_size_um: float,
+                   out_w: int, out_h: int, label: str) -> dict:
+    """Geometry of the bar for one output size, or ValueError before any pixel
+    is read. Refusing is deliberate: a bar that does not fit would otherwise be
+    clipped or shortened, and a wrong physical annotation on a finished-looking
+    figure is the one thing this app must never publish."""
+    um = float(req.um)
+    if not math.isfinite(um) or um <= 0:
+        raise ValueError("スケールバーの長さは 0 より大きい値（µm）にしてください。")
+    color = req.color
+    if (not isinstance(color, list) or len(color) != 3
+            or any(type(v) is not int or not 0 <= v <= 255 for v in color)):
+        raise ValueError("スケールバーの色が不正です。")
+    size = float(req.size)
+    if not math.isfinite(size) or not _SCALEBAR_SIZE_RANGE[0] <= size <= _SCALEBAR_SIZE_RANGE[1]:
+        raise ValueError("スケールバーの大きさは 25〜400% の範囲で指定してください。")
+    if not (math.isfinite(pixel_size_um) and pixel_size_um > 0):
+        raise ValueError(
+            f"{label}: 画素サイズ（µm/px）が記録されていないため、スケールバーを入れられません。"
+            "スケールバーを外すか、この画像を選択から外してください。"
+        )
+    pos = None
+    if req.pos is not None:
+        try:
+            fx, fy = float(req.pos["fx"]), float(req.pos["fy"])
+        except (KeyError, TypeError, ValueError):
+            raise ValueError("スケールバーの位置が不正です。") from None
+        if not (math.isfinite(fx) and math.isfinite(fy) and 0 <= fx <= 1 and 0 <= fy <= 1):
+            raise ValueError("スケールバーの位置が不正です。")
+        pos = (fx, fy)
+    if out_w <= 0 or out_h <= 0:
+        raise ValueError(f"{label}: 保存画像のサイズが不正です。")
+    # Same convention as a Plate PDF cell: strokes and label proportional to the
+    # output width, clamped so tiny crops stay legible and huge stitches do not
+    # get a bar the size of a cell.
+    visual = min(4.0, max(0.75, out_w / 600.0)) * size
+    bar_px = um / pixel_size_um
+    pad = int(round(15 * visual))
+    thickness = max(1, int(round(3 * visual)))
+    outline = max(thickness + 2, int(round(6 * visual)))
+    font_px = max(8, int(round(12 * visual)))
+    gap = max(2, int(round(5 * visual)))
+    stroke = max(1, int(round(1.5 * visual)))
+    font = _scalebar_font(font_px)
+    text = plate.normalize_text(_format_um(um))
+    label_w = int(math.ceil(font.getlength(text))) + 2 * stroke
+    block_h = font_px + gap + outline
+    avail_w = out_w - 2 * pad
+    if bar_px > avail_w or label_w > avail_w:
+        raise ValueError(
+            f"{label}: スケールバー {_format_um(um)}（{bar_px:.0f} px）は保存画像（幅 {out_w} px）に"
+            "収まりません。長さを短くするか、大きさを下げてください。何も保存していません。"
+        )
+    if block_h > out_h - 2 * pad:
+        raise ValueError(
+            f"{label}: 保存画像の高さ（{out_h} px）に対してスケールバーが大きすぎます。"
+            "大きさを下げてください。何も保存していません。"
+        )
+    return {
+        "um": um, "bar_px": bar_px, "color": [int(v) for v in color], "pos": pos,
+        "pad": pad, "thickness": thickness, "outline": outline, "font_px": font_px,
+        "gap": gap, "stroke": stroke, "text": text, "label_w": label_w,
+        "block_h": block_h, "out_w": out_w, "out_h": out_h,
+    }
+
+
+def _burn_scalebar(img_rgb: np.ndarray, plan: dict) -> np.ndarray:
+    """The rendered image with the planned bar and label composited in.
+
+    Drawn on an RGBA layer over just the bar's bounding box and alpha-blended
+    into the array, so 16-bit TIFFs get the same antialiased bar as 8-bit
+    output and the verification that follows compares the exact pixels saved.
+    """
+    from PIL import Image as PILImage, ImageDraw
+    h, w = int(img_rgb.shape[0]), int(img_rgb.shape[1])
+    if (w, h) != (plan["out_w"], plan["out_h"]):
+        raise ValueError("スケールバーの計算と保存画像のサイズが一致しません。何も保存していません。")
+    pad, bar_px, label_w, block_h = plan["pad"], plan["bar_px"], plan["label_w"], plan["block_h"]
+    outline, thickness, gap, stroke = plan["outline"], plan["thickness"], plan["gap"], plan["stroke"]
+    if plan["pos"] is None:
+        x, baseline = float(pad), float(h - pad)
+    else:
+        x, baseline = plan["pos"][0] * w, plan["pos"][1] * h
+    # Keep the whole block inside the image, as the on-screen placement does.
+    widest = max(bar_px, label_w)
+    x = min(max(x, pad), max(pad, w - widest - pad))
+    baseline = min(max(baseline, pad + block_h), max(pad + block_h, h - pad))
+
+    x0 = max(0, int(math.floor(x - outline - stroke)))
+    x1 = min(w, int(math.ceil(x + widest + outline + stroke)))
+    y0 = max(0, int(math.floor(baseline - block_h - outline - stroke)))
+    y1 = min(h, int(math.ceil(baseline + outline + stroke)))
+    layer = PILImage.new("RGBA", (x1 - x0, y1 - y0), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(layer)
+    r, g, b = plan["color"]
+    lum = (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255
+    edge = (0, 0, 0, 255) if lum > 0.45 else (255, 255, 255, 255)
+    fill = (r, g, b, 255)
+    lx, ly = x - x0, baseline - y0
+    draw.line([(lx, ly), (lx + bar_px, ly)], fill=edge, width=outline)
+    draw.line([(lx, ly), (lx + bar_px, ly)], fill=fill, width=thickness)
+    font = _scalebar_font(plan["font_px"])
+    draw.text((lx, ly - outline / 2 - gap), plan["text"], font=font, fill=fill,
+              stroke_width=stroke, stroke_fill=edge, anchor="ld")
+
+    la = np.asarray(layer, dtype=np.float32)
+    alpha = la[..., 3:4] / 255.0
+    max_val = 65535.0 if img_rgb.dtype == np.uint16 else 255.0
+    region = img_rgb[y0:y1, x0:x1].astype(np.float32)
+    blended = region * (1.0 - alpha) + la[..., :3] * (max_val / 255.0) * alpha
+    out = img_rgb.copy()
+    out[y0:y1, x0:x1] = np.clip(np.rint(blended), 0, max_val).astype(img_rgb.dtype)
+    return out
+
+
 class RenderImage(BaseModel):
     name: str          # filename suffix, e.g. "merge" or a channel name
     width: int
@@ -5539,6 +5831,16 @@ def save_images(req: SaveRequest):
             t_to = max(t_from, min(t_to, n_t - 1))
             t_list = list(range(t_from, t_to + 1))
             crop_rect = _resolve_crop_rect(req.crop, int(meta.width), int(meta.height))
+            # The bar's fit is decided here, before a single plane is read, so a
+            # length that cannot fit refuses the whole export up front.
+            scalebar_plan = None
+            if req.scalebar is not None:
+                out_w, out_h = ((crop_rect[2], crop_rect[3]) if crop_rect
+                                else (int(meta.width), int(meta.height)))
+                scalebar_plan = _plan_scalebar(
+                    req.scalebar, float(meta.pixel_size_x or 0), out_w, out_h,
+                    meta.filename,
+                )
 
             # Names depend on nothing but the settings, so every destination for
             # this image is known before a single plane is read. Collected here
@@ -5557,7 +5859,8 @@ def save_images(req: SaveRequest):
                     if req.save_merge and settings:
                         planned.append(os.path.join(img_dir, f"{basename}_merge{zt}{ext}"))
             pending.append((img_id, r, meta, settings, basename, img_dir,
-                            z_list, t_list, img_z_from, img_z_to, crop_rect))
+                            z_list, t_list, img_z_from, img_z_to, crop_rect,
+                            scalebar_plan))
 
         if not planned:
             raise ValueError("保存する画像がありません。チャンネルとZ/T範囲を確認してください。")
@@ -5622,7 +5925,8 @@ def save_images(req: SaveRequest):
         )
 
         for (img_id, r, meta, settings, basename, img_dir,
-             z_list, t_list, img_z_from, img_z_to, crop_rect) in pending:
+             z_list, t_list, img_z_from, img_z_to, crop_rect,
+             scalebar_plan) in pending:
             # A batch may reach an evicted reader without activating its tab.
             # Keep its decode and every derived frame in one reservation so a
             # concurrent open cannot force another multi-GB source into memory.
@@ -5638,6 +5942,8 @@ def save_images(req: SaveRequest):
                         staged = handle.name
                     # Register before encoding so finally removes a partial file.
                     staged_paths.append(staged)
+                    if scalebar_plan is not None:
+                        img_rgb = _burn_scalebar(img_rgb, scalebar_plan)
                     _save_image_file(img_rgb, req.format, staged)
                     _fsync_file(staged)
                     _assert_saved_image(staged, img_rgb, req.format)

@@ -2,6 +2,10 @@
 //
 // Format: vX.Y.Z
 // Update history (latest first):
+//   1.5.21 — 2026-11-04 — Save As can burn a scale bar into TIFF/PNG/JPEG
+//     output (on by default), with the length and the stroke/label size
+//     editable in the dialog; a bar that would not fit is refused before
+//     anything is written.
 //   1.5.20 — 2026-10-15 — File tabs can be reordered by drag and drop; every
 //     list that follows the tab order (Compare, Pseudo Plate, CH一括) follows
 //     the new order.
@@ -95,4 +99,4 @@
 //     and TIFF/PNG/JPEG plus OME-TIFF export.
 //   0.x — pre-release development (unversioned)
 
-export const VERSION = '1.5.20';
+export const VERSION = '1.5.21';
