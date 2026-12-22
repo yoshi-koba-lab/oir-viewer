@@ -7,6 +7,11 @@ import {
   ownsThreeDSaveCrop,
   ThreeDSaveGuard,
 } from '../src/utils/threeDSave.ts';
+import {
+  exportScalebarPlacement,
+  SCALEBAR_BLOCK_H,
+  scalebarPlacement,
+} from '../src/utils/scalebar.ts';
 
 test('capture phases leave the final percentage for the filesystem write', () => {
   // MERGE + four channels + one all-or-nothing write.
@@ -103,9 +108,9 @@ test('completed 3D crop fits the display and avoids a second capture crop', () =
   assert.match(viewer, /cropPanelOpen && \(\s*<CropOverlay/);
   assert.match(viewer, /volumeViewportRect\(/);
   assert.match(viewer, /fitRect=\{cropViewportRect \?\? undefined\}/);
-  assert.match(viewer, /renderedRect=\{cropViewportRect/);
+  assert.match(viewer, /renderedRect=\{scalebarRect\}/);
   assert.match(readFileSync(new URL('../src/components/ScalebarOverlay.tsx', import.meta.url), 'utf8'), /renderedRect/);
-  assert.match(viewer, /displayFitted && cropViewportRect/);
+  assert.match(viewer, /exportScalebarPlacement\(\s*scalebarRect, scalebarPos/);
   assert.match(viewer, /if \(cropPanelOpen\) \{\s*orbit\.current\.az = 0;\s*orbit\.current\.el = 0;/);
   assert.match(viewer, /\}, \[activeImageId, cropPanelOpen\]\);/);
   assert.match(viewer, /setVolume3D\(\{\s*az,\s*el/);
@@ -114,7 +119,37 @@ test('completed 3D crop fits the display and avoids a second capture crop', () =
   assert.match(viewer, /displayCropMatchesSnapshot\(displayCropFitRef\.current, saveSnapshot\)/);
   assert.match(shader, /uniform vec2 uCropMin/);
   assert.match(shader, /uniform vec2 uCropMax/);
-  assert.match(shader, /tex\.x < uCropMin\.x/);
+  assert.match(shader, /low = vec3\(uCropMin\.x, 1\.0 - uCropMax\.y, uZMin\)/);
+  assert.match(shader, /high = vec3\(uCropMax\.x, 1\.0 - uCropMin\.y, uZMax\)/);
+  assert.match(shader, /intersectBox\(vOrigin, rayDir, low, high\)/);
   assert.match(plate, /uCropMin: \{ value: new THREE\.Vector2\(0, 0\) \}/);
   assert.match(plate, /uCropMax: \{ value: new THREE\.Vector2\(1, 1\) \}/);
+});
+
+test('a saved 3D frame puts the bar where the screen shows it, letterboxed or not', () => {
+  const view = { w: 1000, h: 700 };
+  const bar = { um: 100, px: 120 };
+  const rects = [
+    { x: 150, y: 0, w: 700, h: 700 },    // square image, black at both sides
+    { x: 0, y: 100, w: 1000, h: 500 },   // wide image, black above and below
+    { x: 0, y: 0, w: 1000, h: 700 },     // fills the canvas
+    undefined,                           // no separate image rectangle
+  ];
+  for (const rect of rects) {
+    const onScreen = rect ?? { x: 0, y: 0, ...view };
+    for (const pos of [null, { fx: 0.5, fy: 0.5 }, { fx: 0.1, fy: 0.9 }, { fx: 0.02, fy: 0.3 }]) {
+      for (const scale of [1, 2]) {
+        const screen = scalebarPlacement(onScreen, pos, view.w, view.h, bar.px, SCALEBAR_BLOCK_H, 14);
+        const saved = exportScalebarPlacement(
+          rect, pos, bar, view.w * scale, view.h * scale, scale,
+        );
+        const where = JSON.stringify({ rect, pos, scale });
+        assert.ok(Math.abs(saved.x - screen.x * scale) < 1e-6, `x ${where}`);
+        assert.ok(Math.abs(saved.baseline - screen.baseline * scale) < 1e-6, `baseline ${where}`);
+        // …and inside the image, not in the black beside it.
+        assert.ok(saved.x >= onScreen.x * scale, `left edge ${where}`);
+        assert.ok(saved.baseline <= (onScreen.y + onScreen.h) * scale, `bottom edge ${where}`);
+      }
+    }
+  }
 });

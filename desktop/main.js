@@ -15,6 +15,7 @@ const { randomUUID } = require('node:crypto');
 const http = require('node:http');
 const path = require('node:path');
 const fs = require('node:fs');
+const { findCopies, trashCopies } = require('./managedCopies');
 
 const isDev = !app.isPackaged;
 /** Give the JVM + Bio-Formats a generous window on a cold start. */
@@ -28,6 +29,7 @@ const BACKEND_TIMEOUT_MS = 120_000;
 const FRONTEND_LAUNCH_NONCE = randomUUID();
 
 let backend = null;
+let backendPort = 0;
 let mainWindow = null;
 let backendLog = '';
 let logStream = null;
@@ -122,14 +124,35 @@ function startBackend() {
       clearTimeout(timer);
       reject(err);
     });
-    backend.on('exit', (code) => {
+    backend.on('exit', (code, signal) => {
+      const asked = backend === null; // stopBackend() lets go of it first
       backend = null;
-      if (settled) return;
+      if (settled) {
+        if (!asked) void offerRestart(signal || `code ${code}`);
+        return;
+      }
       settled = true;
       clearTimeout(timer);
       reject(new Error(`Backend exited with code ${code}.\n\n${backendLog.slice(-2000)}`));
     });
   });
+}
+
+/** The backend is gone, and with it every open image. The window alone can do nothing. */
+async function offerRestart(reason) {
+  if (!mainWindow) return;
+  const { response } = await dialog.showMessageBox(mainWindow, {
+    type: 'error',
+    message: '画像を読み込む内部プログラムが停止しました',
+    detail: '再起動すると、もう一度画像を開けます。表示の設定は残っています。\n'
+      + '保存の途中だった場合は、もう一度保存してください。\n\n'
+      + `原因の記録は、再起動後に「ヘルプ → ログフォルダを開く」で見られます（${reason}）。`,
+    buttons: ['再起動', '終了'],
+    defaultId: 0,
+    cancelId: 1,
+  });
+  if (response === 0) app.relaunch();
+  app.quit();
 }
 
 function stopBackend() {
@@ -228,6 +251,62 @@ function registerDialogHandlers() {
   });
 }
 
+/** Ask the page to carry out a menu item. */
+function tellPage(command) {
+  if (mainWindow) mainWindow.webContents.send('menu:command', command);
+}
+
+/** Where the images open right now are stored. */
+function openImagePaths() {
+  return new Promise((resolve, reject) => {
+    http.get({ host: '127.0.0.1', port: backendPort, path: '/api/images', timeout: 5000 }, (res) => {
+      let body = '';
+      res.setEncoding('utf8');
+      res.on('data', (chunk) => { body += chunk; });
+      res.on('end', () => {
+        try {
+          resolve(JSON.parse(body).map((image) => image.source_path));
+        } catch (error) { reject(error); }
+      });
+    }).on('error', reject).on('timeout', function abort() { this.destroy(new Error('timeout')); });
+  });
+}
+
+/** Help menu: move the copies earlier versions made of dropped images to the trash. */
+async function tidyCopies() {
+  const root = path.join(app.getPath('home'), '.oir-viewer', 'uploads');
+  const say = (type, message, detail) => dialog.showMessageBox(mainWindow, { type, message, detail });
+  try {
+    const { copies, bytes, others } = await findCopies(root, await openImagePaths());
+    const kept = others > 0
+      ? `同じ場所にある保存画像や、いま開いている画像など ${others} 個は残します。` : '';
+    if (copies.length === 0) {
+      await say('info', '片付ける複製はありません', kept);
+      return;
+    }
+    const size = bytes < 1e9 ? `${Math.ceil(bytes / 1e6)} MB` : `${(bytes / 1e9).toFixed(1)} GB`;
+    const { response } = await dialog.showMessageBox(mainWindow, {
+      type: 'question',
+      message: `ドロップした画像の複製が ${copies.length} 個、${size} あります`,
+      detail: '以前の版は、画像をドロップするたびに複製を保存して開いていました。'
+        + 'いまの版は元のファイルを直接開くので、この複製は使いません。\n\n'
+        + 'ゴミ箱に移すだけなので、空にするまでは戻せます。'
+        + `元のファイルを消した画像があれば、先にフォルダから取り出してください。\n\n${kept}`.trimEnd(),
+      buttons: ['ゴミ箱に移す', 'フォルダを開く', 'キャンセル'],
+      defaultId: 2,
+      cancelId: 2,
+    });
+    if (response === 1) shell.openPath(root);
+    if (response !== 0) return;
+    const failed = await trashCopies(root, copies, (file) => shell.trashItem(file));
+    const moved = `${copies.length - failed.length} 個をゴミ箱に移しました`;
+    if (failed.length === 0) await say('info', moved, 'ゴミ箱を空にすると、ディスクの空きが増えます。');
+    else await say('warning', `${moved}。${failed.length} 個は移せませんでした`, failed.slice(0, 10).join('\n'));
+  } catch (error) {
+    await say('error', '複製を片付けられませんでした', String(error && error.message ? error.message : error));
+  }
+}
+
 function createWindow(port) {
   mainWindow = new BrowserWindow({
     width: 1500,
@@ -277,8 +356,20 @@ if (!app.requestSingleInstanceLock()) {
     // loads, and an unhandled invoke would reject rather than wait.
     registerDialogHandlers();
 
+    const isMac = process.platform === 'darwin';
     Menu.setApplicationMenu(Menu.buildFromTemplate([
-      ...(process.platform === 'darwin' ? [{ role: 'appMenu' }] : []),
+      ...(isMac ? [{ role: 'appMenu' }] : []),
+      {
+        label: 'ファイル',
+        submenu: [
+          { label: '開く…', accelerator: 'CmdOrCtrl+O', click: () => tellPage('open') },
+          { label: '画像を閉じる', accelerator: 'CmdOrCtrl+W', click: () => tellPage('close-image') },
+          { type: 'separator' },
+          isMac
+            ? { label: 'ウィンドウを閉じる', accelerator: 'Cmd+Shift+W', role: 'close' }
+            : { label: '終了', role: 'quit' },
+        ],
+      },
       { role: 'editMenu' },
       {
         label: 'View',
@@ -290,7 +381,12 @@ if (!app.requestSingleInstanceLock()) {
           { role: 'togglefullscreen' },
         ],
       },
-      { role: 'windowMenu' },
+      {
+        // Not the ready-made windowMenu: on Windows its Close takes Ctrl+W.
+        label: 'Window',
+        role: 'window',
+        submenu: [{ role: 'minimize' }, { role: 'zoom' }, ...(isMac ? [{ role: 'front' }] : [])],
+      },
       {
         label: 'ヘルプ',
         submenu: [
@@ -301,31 +397,26 @@ if (!app.requestSingleInstanceLock()) {
               shell.openPath(logDir());
             },
           },
+          { label: 'ドロップした画像の複製を片付ける…', click: () => { void tidyCopies(); } },
         ],
       },
     ]));
 
     try {
-      const port = await startBackend();
-      await waitForServer(port);
-      createWindow(port);
+      backendPort = await startBackend();
+      await waitForServer(backendPort);
+      createWindow(backendPort);
     } catch (err) {
       dialog.showErrorBox('OIR Viewer が起動できませんでした', String(err && err.message ? err.message : err));
       app.quit();
     }
   });
 
+  // On macOS too. The backend holds the images and ends with the window, so an
+  // app that stayed in the Dock had nothing to show when it was clicked again.
   app.on('window-all-closed', () => {
     stopBackend();
-    if (process.platform !== 'darwin') app.quit();
-  });
-
-  app.on('activate', () => {
-    // macOS: re-open a window if the backend is still alive.
-    if (!mainWindow && backend) {
-      const m = backendLog.match(/listening on http:\/\/127\.0\.0\.1:(\d+)/);
-      if (m) createWindow(Number(m[1]));
-    }
+    app.quit();
   });
 
   app.on('before-quit', stopBackend);

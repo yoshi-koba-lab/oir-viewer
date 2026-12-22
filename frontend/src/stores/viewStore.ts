@@ -4,7 +4,7 @@ import type { ImageMetadata } from '../utils/api';
 import { threeDSaveIsBusy } from './operationStore';
 
 export type ROITool = 'none' | 'line' | 'rect' | 'ellipse';
-export type ViewMode = '2d' | 'mip' | '3d' | 'split' | 'compare';
+export type ViewMode = '2d' | 'mip' | '3d' | 'split' | 'compare' | 'gallery';
 
 export interface ROI {
   id: string;

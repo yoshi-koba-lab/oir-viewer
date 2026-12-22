@@ -1,7 +1,7 @@
 {
   "name": "oir-viewer-desktop",
   "productName": "OIR Viewer",
-  "version": "1.5.21",
+  "version": "1.6.0",
   "description": "Viewer for .oir and other microscopy image stacks",
   "main": "main.js",
   "private": true,
@@ -26,6 +26,7 @@
     },
     "files": [
       "main.js",
+      "managedCopies.js",
       "preload.js",
       "package.json"
     ],

@@ -1,6 +1,24 @@
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import test from 'node:test';
+import { existsSync } from 'node:fs';
+import { registerHooks } from 'node:module';
+import { fileURLToPath } from 'node:url';
+
+registerHooks({
+  resolve(specifier, context, nextResolve) {
+    if ((specifier.startsWith('./') || specifier.startsWith('../'))
+      && !/\.[a-z0-9]+$/i.test(specifier)) {
+      for (const extension of ['.ts', '.tsx', '.js']) {
+        const candidate = new URL(`${specifier}${extension}`, context.parentURL);
+        if (existsSync(fileURLToPath(candidate))) {
+          return nextResolve(candidate.href, context);
+        }
+      }
+    }
+    return nextResolve(specifier, context);
+  },
+});
 
 const { pickedFileInput } = await import('../src/utils/api.ts');
 
@@ -36,9 +54,34 @@ test('browser file picker uploads File objects while Electron keeps native paths
   assert.match(api, /input\.click\(\)/u);
   assert.match(api, /files: File\[\]/u);
   assert.match(api, /typeof document !== 'undefined'\) return chooseBrowserFiles\(\)/u);
-  // Both entry points must upload browser File objects, never pass their empty
-  // browser `paths` array to `/api/open`.
-  assert.match(toolbar, /if \(picked\.cancelled\) return;/u);
-  assert.match(toolbar, /selected\.kind === 'files'[\s\S]*uploadFileBatch\(selected\.files\)/u);
-  assert.match(app, /selected\.kind === 'files'[\s\S]*uploadFileBatch\(selected\.files\)/u);
+  // Both entry points take the one route tested below.
+  assert.match(toolbar, /await openWithPicker\(\)/u);
+  assert.match(app, /await openWithPicker\(\)/u);
+});
+
+test('chosen paths are opened, chosen File objects uploaded, and a silent picker is reported', async (t) => {
+  const { openWithPicker } = await import('../src/hooks/openWithPicker.ts');
+  const requests = [];
+  t.mock.method(globalThis, 'fetch', async (url) => {
+    requests.push(decodeURIComponent(String(url)).split('&')[0]);
+    return Response.json({ error: 'refused' }, { status: 400 });
+  });
+  const pick = async (answer) => {
+    requests.length = 0;
+    globalThis.window = { electronAPI: { chooseFiles: async () => answer } };
+    return openWithPicker();
+  };
+  t.after(() => { delete globalThis.window; });
+
+  const native = await pick({ paths: ['/data/a.oir'], cancelled: false });
+  assert.match(requests[0], /^\/api\/open\?path=\/data\/a\.oir$/u);
+  assert.match(native.problem, /a\.oir/u);
+
+  await pick({ paths: [], files: [new File(['x'], 'b.tif')], cancelled: false });
+  assert.equal(requests[0], '/api/upload');
+  assert.ok(!requests.some((url) => url.startsWith('/api/open')), 'a browser gives no path to open');
+
+  assert.deepEqual(await pick({ paths: [], cancelled: true }), { opened: false, problem: null });
+  assert.deepEqual(requests, []);
+  assert.match((await pick({ paths: [], cancelled: false })).problem, /選択されませんでした/u);
 });

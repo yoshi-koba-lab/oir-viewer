@@ -1,8 +1,8 @@
 import { useEffect, useMemo, useState } from 'react';
 import { useImageStore } from '../stores/imageStore';
-import { imageOperationIsBusy, closeImageById } from '../hooks/useImageLoader';
+import { imageOperationIsBusy, closeImages } from '../hooks/useImageLoader';
 import { threeDSaveIsBusy, useOperationStore } from '../stores/operationStore';
-import { closeOrder, pruneFileSelection } from '../utils/fileManager';
+import { pruneFileSelection } from '../utils/fileManager';
 
 interface Props {
   onClose: () => void;
@@ -51,18 +51,8 @@ export function FileManagerDrawer({ onClose }: Props) {
     if (threeDSaveIsBusy() || useOperationStore.getState().imageLoad || imageOperationIsBusy()) return;
     setClosing(true);
     try {
-      const order = closeOrder(selectedLive, imageList, activeImageId);
-      const remaining = new Set(order);
-      for (const id of order) {
-        if (threeDSaveIsBusy() || useOperationStore.getState().imageLoad) break;
-        await closeImageById(id);
-        // closeImageById records failures in the existing store error toast and
-        // resolves after its reconciliation attempt. Keep failed and unvisited
-        // ids checked so the user can retry instead of losing the selection.
-        if (useImageStore.getState().imageList.some((image) => image.id === id)) break;
-        remaining.delete(id);
-      }
-      setSelected(remaining);
+      // What could not be closed stays checked, so it can be retried.
+      setSelected(new Set(await closeImages(selectedLive)));
     } finally {
       setClosing(false);
     }

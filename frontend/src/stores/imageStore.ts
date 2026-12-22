@@ -194,11 +194,15 @@ function refitControlMax(ch: ChannelState, windowMax: number, bitDepth: number):
 }
 
 /** Build the file-declared channel display before any pixels or saved view. */
-function channelsFromMetadata(metadata: ImageMetadata, count = metadata.num_channels): ChannelState[] {
+export function channelsFromMetadata(metadata: ImageMetadata, count = metadata.num_channels): ChannelState[] {
   const channelTypes = metadata.channel_types ?? [];
   const channelColors = metadata.channel_colors ?? [];
   const channelRanges = metadata.channel_ranges ?? [];
   const channels: ChannelState[] = [];
+  // Transmitted light covers the fluorescence, so it starts hidden, unless it is
+  // all there is to see.
+  const hideTransmitted = Array.from({ length: count }, (_, i) => channelTypes[i])
+    .some((type) => type !== 'transmitted');
   for (let i = 0; i < count; i++) {
     const isTransmitted = channelTypes[i] === 'transmitted';
     const fileColor = channelColors[i];
@@ -214,7 +218,7 @@ function channelsFromMetadata(metadata: ImageMetadata, count = metadata.num_chan
     const hasFileRange = Array.isArray(fileRange)
       && fileRange.length === 2 && fileRange[1] > fileRange[0];
     channels.push({
-      visible: !isTransmitted,
+      visible: !(isTransmitted && hideTransmitted),
       color,
       min: hasFileRange ? fileRange[0] : 0,
       max: hasFileRange ? fileRange[1] : 65535,
@@ -229,8 +233,15 @@ function channelsFromMetadata(metadata: ImageMetadata, count = metadata.num_chan
   return channels;
 }
 
+/** Indices of the channels on screen, or of all when every one is switched off. */
+export function shownChannels(channels: readonly Pick<ChannelState, 'visible'>[]): number[] {
+  const all = channels.map((_, i) => i);
+  const shown = all.filter((i) => channels[i].visible);
+  return shown.length > 0 ? shown : all;
+}
+
 /** Attach one decoded channel without changing an already-established window. */
-function channelWithPixels(
+export function channelWithPixels(
   channel: ChannelState,
   data: Uint16Array,
   autoMin: number,

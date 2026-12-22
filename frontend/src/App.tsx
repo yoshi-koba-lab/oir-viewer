@@ -1,7 +1,5 @@
-import { useState, useCallback, useEffect } from 'react';
-import {
-  useImageLoader, uploadFileBatch, openPathBatch, showDefaultViewForActiveImage,
-} from './hooks/useImageLoader';
+import { useState, useCallback } from 'react';
+import { useImageLoader } from './hooks/useImageLoader';
 import { useImageStore } from './stores/imageStore';
 import { threeDSaveIsBusy, useOperationStore } from './stores/operationStore';
 import { useViewStore } from './stores/viewStore';
@@ -19,13 +17,22 @@ import { MetadataPanel } from './components/MetadataPanel';
 import { SplitView } from './components/SplitView';
 import { Volume3DViewer } from './components/Volume3DViewer';
 import { CompareView } from './components/CompareView';
+import { GalleryView } from './components/GalleryView';
 import { CropSettingsPanel } from './components/CropSettingsPanel';
-import { chooseFiles, pickedFileInput } from './utils/api';
+import { openDropped } from './hooks/openDropped';
+import { openWithPicker } from './hooks/openWithPicker';
+import { useShortcuts } from './hooks/useShortcuts';
+import { canOpenInPlace } from './utils/api';
+import { topDialog } from './utils/dialogs';
 import { VERSION } from './constants/version';
 import './index.css';
 
+/** Opening an image would pull it from under a dialog, or from under a save. */
+const takesNoDrop = () => threeDSaveIsBusy() || topDialog() !== null;
+
 function App() {
   useImageLoader();
+  useShortcuts();
   const loading = useImageStore((s) => s.loading);
   const metadata = useImageStore((s) => s.metadata);
   const activeImageId = useImageStore((s) => s.activeImageId);
@@ -34,12 +41,20 @@ function App() {
   const threeDSave = useOperationStore((s) => s.threeDSave);
   const imageLoad = useOperationStore((s) => s.imageLoad);
   const [dragOver, setDragOver] = useState(false);
+  const [largeDrop, setLargeDrop] = useState<
+    { count: number; answer: (open: boolean) => void } | null
+  >(null);
   const [fileManagerOpen, setFileManagerOpen] = useState(false);
 
   const handleDragOver = useCallback((e: React.DragEvent) => {
+    // Tabs and Compare rows are dragged too; only files are ours to accept.
+    if (!e.dataTransfer.types.includes('Files')) return;
     e.preventDefault();
     e.stopPropagation();
-    if (threeDSaveIsBusy()) return;
+    if (takesNoDrop()) {
+      e.dataTransfer.dropEffect = 'none';
+      return;
+    }
     setDragOver(true);
   }, []);
 
@@ -49,11 +64,18 @@ function App() {
     setDragOver(false);
   }, []);
 
+  const confirmLargeDrop = useCallback((count: number) => new Promise<boolean>((resolve) => {
+    setLargeDrop({
+      count,
+      answer: (open) => { setLargeDrop(null); resolve(open); },
+    });
+  }), []);
+
   const handleDrop = useCallback(async (e: React.DragEvent) => {
     e.preventDefault();
     e.stopPropagation();
     setDragOver(false);
-    if (threeDSaveIsBusy()) return;
+    if (takesNoDrop()) return;
 
     const files = Array.from(e.dataTransfer.files);
     if (files.length === 0) return;
@@ -61,14 +83,13 @@ function App() {
     // One batch owns one progress denominator. Restarting a 0–100 bar for each
     // dropped file made the number move backwards and obscured partial failures.
     try {
-      const { lastOpenedId } = await uploadFileBatch(files);
-      if (lastOpenedId) showDefaultViewForActiveImage(lastOpenedId);
+      await openDropped(files, confirmLargeDrop);
     } catch (e) {
       useImageStore.getState().setLoadError(
         e instanceof Error ? e.message : String(e),
       );
     }
-  }, []);
+  }, [confirmLargeDrop]);
 
   return (
     <div
@@ -94,6 +115,8 @@ function App() {
         <WelcomeScreen />
       ) : viewMode === 'compare' ? (
         <CompareView />
+      ) : viewMode === 'gallery' ? (
+        <GalleryView />
       ) : (
         <div data-main-workspace className="flex flex-1 overflow-hidden">
           {/* Crop settings are a real workspace column, not a floating popup.
@@ -186,8 +209,47 @@ function App() {
         <div className="absolute inset-0 z-50 flex items-center justify-center bg-black/70 border-2 border-dashed border-[var(--accent)] pointer-events-none">
           <div className="text-center">
             <div className="text-4xl mb-3">+</div>
-            <p className="text-lg font-semibold">Drop image file to open</p>
-            <p className="text-sm text-[var(--text-secondary)] mt-1">.oir, .oif, .oib, .tif, .nd2, ...</p>
+            <p className="text-lg font-semibold">ドロップして開く</p>
+            <p className="text-sm text-[var(--text-secondary)] mt-1">
+              {canOpenInPlace()
+                ? '画像ファイル、画像の入ったフォルダ、MATL 撮影フォルダ'
+                : '.oir, .oif, .oib, .tif, .nd2, …'}
+            </p>
+          </div>
+        </div>
+      )}
+
+      {largeDrop && (
+        <div
+          className="fixed inset-0 z-[80] flex items-center justify-center bg-black/70 p-6"
+          role="alertdialog"
+          aria-modal="true"
+          aria-labelledby="large-drop-title"
+        >
+          <div className="w-full max-w-sm rounded-xl border border-[var(--border)] bg-[var(--bg-panel)] p-5 shadow-2xl">
+            <h2 id="large-drop-title" className="text-sm font-semibold">
+              {largeDrop.count} 枚の画像を開きますか？
+            </h2>
+            <p className="mt-2 text-xs leading-relaxed text-[var(--text-secondary)]">
+              1枚ずつ順に読み込みます。枚数が多いほど時間がかかります。
+            </p>
+            <div className="mt-4 flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => largeDrop.answer(false)}
+                className="rounded bg-[var(--border)] px-3 py-1.5 text-xs text-[var(--text-secondary)] hover:text-white"
+              >
+                開かない
+              </button>
+              <button
+                type="button"
+                autoFocus
+                onClick={() => largeDrop.answer(true)}
+                className="rounded bg-[var(--accent)] px-3 py-1.5 text-xs text-white hover:opacity-90"
+              >
+                開く
+              </button>
+            </div>
           </div>
         </div>
       )}
@@ -253,25 +315,9 @@ function WelcomeScreen() {
     if (threeDSaveIsBusy()) return;
     setError('');
     setBusy(true);
-    try {
-      const picked = await chooseFiles();
-      if (threeDSaveIsBusy()) return;
-      const selected = pickedFileInput(picked);
-      if (!selected) return;
-      // Electron returns filesystem paths; a browser trial returns File
-      // objects and uploads them through the safe `/api/upload` route.
-      const { lastOpenedId, failures } = selected.kind === 'files'
-        ? await uploadFileBatch(selected.files)
-        : await openPathBatch(selected.paths);
-      if (lastOpenedId) showDefaultViewForActiveImage(lastOpenedId);
-      if (failures.length) {
-        setError(failures.map(({ label, message }) => `${label}: ${message}`).join('\n'));
-      }
-    } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
-    } finally {
-      setBusy(false);
-    }
+    const { problem } = await openWithPicker();
+    setError(problem ?? '');
+    setBusy(false);
   };
 
   return (
@@ -290,10 +336,17 @@ function WelcomeScreen() {
           ここにファイルをドラッグ&amp;ドロップしても開けます。<br />
           <span className="text-xs">.oir / .oib / .oif / .tif / .nd2 / .lif / .czi</span>
         </p>
-        <p className="text-[10px] text-[var(--text-secondary)] mt-4 leading-relaxed">
-          1 GB を超える分割された .oir は、続きのファイル（_00001 など）を一緒に読む必要があるため、
-          ドラッグ&amp;ドロップではなく「ファイルを開く」から元の保存場所を指定してください。
-        </p>
+        {canOpenInPlace() ? (
+          <p className="text-[10px] text-[var(--text-secondary)] mt-4 leading-relaxed">
+            フォルダごとドロップすると、中の画像をまとめて開きます。
+            MATL 撮影フォルダはプレートとして読み込みます。
+          </p>
+        ) : (
+          <p className="text-[10px] text-[var(--text-secondary)] mt-4 leading-relaxed">
+            1 GB を超える分割された .oir は、続きのファイル（_00001 など）を一緒に読む必要があるため、
+            ドラッグ&amp;ドロップではなく「…」から元の保存場所を指定してください。
+          </p>
+        )}
         {error && <p className="text-xs text-red-400 mt-4 whitespace-pre-wrap">{error}</p>}
       </div>
     </div>
@@ -303,18 +356,18 @@ function WelcomeScreen() {
 /** Persistent banner for a file that opened but is incomplete or suspect. */
 function FileWarningBanner() {
   const warning = useImageStore((s) => s.metadata?.warning);
-  const [dismissed, setDismissed] = useState(false);
+  const imageId = useImageStore((s) => s.activeImageId);
+  // Dismissal belongs to one image: another file, or this one opened again,
+  // surfaces its own warning.
+  const [dismissedFor, setDismissedFor] = useState<string | null>(null);
 
-  // A different file (or a re-open) should surface its own warning again.
-  useEffect(() => setDismissed(false), [warning]);
-
-  if (!warning || dismissed) return null;
+  if (!warning || dismissedFor === imageId) return null;
   return (
     <div className="absolute bottom-4 left-1/2 -translate-x-1/2 z-50 flex items-start gap-3 max-w-[720px] bg-amber-500 text-black text-xs px-4 py-2.5 rounded-lg shadow-xl">
       <span className="shrink-0">⚠</span>
       <span className="leading-relaxed">{warning}</span>
       <button
-        onClick={() => setDismissed(true)}
+        onClick={() => setDismissedFor(imageId)}
         className="shrink-0 opacity-60 hover:opacity-100 transition"
         aria-label="Dismiss warning"
       >

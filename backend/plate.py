@@ -414,7 +414,7 @@ def require_complete_split(reader_j, path: Path, actual_z: int) -> None:
     """
     from reader import declared_z_length
 
-    declared = declared_z_length(reader_j)
+    declared = declared_z_length(reader_j, path)
     if declared <= actual_z:
         return
     chunks = count_chunks(path)
@@ -692,7 +692,7 @@ _PROBE_JA = "状ア"
 _PROBE_SYM = "µμ°βα±×–℃Å"
 
 
-def _glyph_gaps(font, text: str) -> str:
+def glyph_gaps(font, text: str) -> str:
     """Which characters this font would draw as .notdef boxes.
 
     A missing glyph still renders, with its own bounding box, so every cheap way
@@ -743,11 +743,11 @@ def resolve_font_name() -> tuple[str | None, str]:
             probe = ImageFont.truetype(name, 24)
         except OSError:
             continue
-        if _glyph_gaps(probe, _PROBE_JA):
+        if glyph_gaps(probe, _PROBE_JA):
             if latin is None:
                 latin = name
             continue
-        gaps = _glyph_gaps(probe, normalize_text(_PROBE_SYM))
+        gaps = glyph_gaps(probe, normalize_text(_PROBE_SYM))
         if best is None or len(gaps) < len(best[1]):
             best = (name, gaps)
         if not gaps:
@@ -1524,6 +1524,27 @@ def _selftest_split_guard() -> int:
             # "2" alone would pass on "B02" or "_00002"; the count must be stated.
             if "B02" not in msg or "続きのファイル 2 個" not in msg:
                 print(f"selftest FAILED: message omits well or chunk count: {msg!r}", flush=True)
+                return 14
+
+            # The flattened table cannot tell the parameter set in use from the
+            # unused one beside it, so it says 13 for a complete 10-plane stack.
+            # The file's own XML decides: that well must pass, and a genuinely
+            # truncated one must still fail even where the table looks satisfied.
+            from oir_container import write_synthetic_oir
+            whole = write_synthetic_oir(
+                d / "Stitch_D04_G001.oir", [("true", "true", 10), ("true", "false", 13)])
+            require_complete_split(_FakeReader(_z_axis(13)), whole, 10)
+            short = write_synthetic_oir(
+                d / "Stitch_D05_G001.oir", [("true", "true", 50), ("true", "false", 13)])
+            try:
+                require_complete_split(_FakeReader(_z_axis(13)), short, 13)
+            except ValueError as e:
+                msg = str(e)
+            else:
+                print("selftest FAILED: a truncated well passed on its unused Z range", flush=True)
+                return 14
+            if "13/50" not in msg:
+                print(f"selftest FAILED: container Z missing from message: {msg!r}", flush=True)
                 return 14
 
             # A metadata READ failure must fail the well, not disarm the guard:

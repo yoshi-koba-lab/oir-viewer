@@ -19,6 +19,8 @@ import {
   type SavedImageView,
 } from '../utils/api';
 import { fetchAllChannelsCached, prefetchSlice, clearImageCache } from '../utils/sliceCache';
+import { closeOrder } from '../utils/fileManager';
+import { clearOverviews } from '../utils/overviewCache';
 import {
   discardSettingsWork,
   flushSettings,
@@ -214,7 +216,18 @@ function rememberActiveViewMode(): void {
   }
 }
 
+const inGallery = () => useViewStore.getState().viewMode === 'gallery';
+
+/**
+ * Unmount the WebGL volume before another source loads. The gallery holds none,
+ * and closing or adding images there must not throw the user out of it.
+ */
+function releaseVolumeView(): void {
+  if (!inGallery()) useViewStore.getState().setViewMode('2d');
+}
+
 function showRememberedOrDefaultView(imageId: string, numZ: number): void {
+  if (inGallery()) return;
   const remembered = rememberedViewModes.get(imageId);
   useViewStore.getState().setViewMode(rememberedOrDefaultViewMode(remembered, numZ));
   presentedViewIds.add(imageId);
@@ -319,6 +332,7 @@ async function reconcileBackendActive(previousImageId: string | null): Promise<v
 function applyDefaultViewForActiveImage(expectedImageId?: string): boolean {
   const { activeImageId, metadata } = useImageStore.getState();
   if (expectedImageId && activeImageId !== expectedImageId) return false;
+  if (inGallery()) return true;
   useViewStore.getState().setViewMode(defaultViewMode(metadata?.num_z ?? 0));
   if (activeImageId) presentedViewIds.add(activeImageId);
   return true;
@@ -642,7 +656,7 @@ async function switchToImageNow(
   // Unmount the previous WebGL volume before loading another multi-gigabyte
   // source. The new image enters its own default view only after its metadata,
   // pixels and persisted display settings agree.
-  useViewStore.getState().setViewMode('2d');
+  releaseVolumeView();
   try {
     // Save current view state
     store.saveViewState();
@@ -699,6 +713,60 @@ export function switchToImage(id: string): Promise<void> {
   }, undefined);
 }
 
+/** The page of all open images. The image on display keeps its 2D/3D choice. */
+export function showGallery(): void {
+  if (threeDSaveIsBusy()) return;
+  rememberActiveViewMode();
+  // Until it is shown on its own again, the view mode says nothing about it.
+  presentedViewIds.delete(useImageStore.getState().activeImageId ?? '');
+  useViewStore.getState().setViewMode('gallery');
+}
+
+/** Show one image on its own, leaving the gallery if that is where we are. */
+export function showImage(id: string): Promise<void> {
+  if (threeDSaveIsBusy()) return Promise.resolve();
+  if (!inGallery()) return switchToImage(id);
+  const { activeImageId, metadata } = useImageStore.getState();
+  const stay = () => {
+    if (activeImageId) showRememberedOrDefaultView(activeImageId, metadata?.num_z ?? 0);
+  };
+  useViewStore.getState().setViewMode('2d');
+  if (id === activeImageId) {
+    stay();
+    return Promise.resolve();
+  }
+  return switchToImage(id).then(() => {
+    // The other image would not open, and this one is still on display.
+    if (useImageStore.getState().activeImageId === activeImageId) stay();
+  });
+}
+
+/** The tab asked for last, while one is still opening. */
+let steppingTo: string | null = null;
+
+/**
+ * Show the next or previous tab, round the ends. Asked again before the image is
+ * there, it goes on from the one asked for last and leaves out those in between.
+ */
+export async function stepImage(by: 1 | -1): Promise<void> {
+  const { imageList, activeImageId } = useImageStore.getState();
+  const from = imageList.findIndex((image) => image.id === (steppingTo ?? activeImageId));
+  if (threeDSaveIsBusy() || from < 0) return;
+  const underWay = steppingTo !== null;
+  let id = imageList[(from + by + imageList.length) % imageList.length].id;
+  steppingTo = id;
+  if (underWay) return;
+  try {
+    for (;;) {
+      await showImage(id);
+      if (id === steppingTo) break;
+      id = steppingTo;
+    }
+  } finally {
+    steppingTo = null;
+  }
+}
+
 /** Close an image by ID. */
 async function closeImageByIdNow(id: string) {
   const store = useImageStore.getState();
@@ -721,6 +789,7 @@ async function closeImageByIdNow(id: string) {
     rememberedViewModes.delete(id);
     presentedViewIds.delete(id);
     clearImageCache(id);
+    clearOverviews(id);
     appliedSettings.delete(id);
     discardSettingsWork(id);
 
@@ -731,7 +800,7 @@ async function closeImageByIdNow(id: string) {
       if (token !== switchToken) return;
     } else if (result.active_id) {
       // The active image went away — follow the server's choice.
-      useViewStore.getState().setViewMode('2d');
+      releaseVolumeView();
       const m = await fetchMetadata(result.active_id);
       if (token !== switchToken) return;
       const saved = useImageStore.getState().imageViewStates[result.active_id];
@@ -759,6 +828,29 @@ async function closeImageByIdNow(id: string) {
 export function closeImageById(id: string): Promise<void> {
   if (threeDSaveIsBusy()) return Promise.resolve();
   return runImageOperation(() => closeImageByIdNow(id), undefined);
+}
+
+/** Close the image on display. A page of several shows none in particular. */
+export async function closeShownImage(): Promise<void> {
+  const id = useImageStore.getState().activeImageId;
+  const { viewMode } = useViewStore.getState();
+  if (!id || viewMode === 'gallery' || viewMode === 'compare' || imageOperationIsBusy()) return;
+  await closeImageById(id);
+}
+
+/** Close several images, the active one last. Resolves to those still open. */
+export async function closeImages(ids: Iterable<string>): Promise<string[]> {
+  const { imageList, activeImageId } = useImageStore.getState();
+  const remaining = closeOrder(ids, imageList, activeImageId);
+  while (remaining.length > 0) {
+    if (threeDSaveIsBusy() || useOperationStore.getState().imageLoad) break;
+    const [id] = remaining;
+    await closeImageById(id);
+    // A close that failed has reported itself and left its tab open.
+    if (useImageStore.getState().imageList.some((image) => image.id === id)) break;
+    remaining.shift();
+  }
+  return remaining;
 }
 
 /**
@@ -789,7 +881,7 @@ async function openAndReloadNow(
   // needed. Unknown paths still release the outgoing WebGL volume before decode.
   const keptLiveMode = previousImageId !== null
     && store.metadata?.source_path === path;
-  if (!keptLiveMode) useViewStore.getState().setViewMode('2d');
+  if (!keptLiveMode) releaseVolumeView();
   try {
     const m = await openFile(path);
     if (token !== switchToken) return null;
@@ -887,7 +979,7 @@ async function uploadAndReloadNow(
   store.saveViewState();
   store.setLoading(true);
   store.setLoadError(null);
-  useViewStore.getState().setViewMode('2d');
+  releaseVolumeView();
   try {
     const m = await uploadFile(file);
     if (token !== switchToken) return null;

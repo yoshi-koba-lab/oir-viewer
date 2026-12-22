@@ -62,3 +62,17 @@ export function isSameSetReordered(current: readonly string[], next: readonly st
   if (!next.every((id) => seen.has(id)) || new Set(next).size !== next.length) return false;
   return next.some((id, index) => id !== current[index]);
 }
+
+/**
+ * Shorten a filename, keeping BOTH ends visible.
+ * Microscopy filenames share a long stem and differ only in the middle
+ * (marker) or the tail (`-1` / `-2`), so a plain end-truncation can make two
+ * different files look identical. Eliding the middle keeps the tail — the part
+ * that distinguishes repeat acquisitions of the same sample.
+ */
+export function shortenName(name: string, max = 34): string {
+  if (name.length <= max) return name;
+  const tail = Math.min(16, Math.floor(max / 2)); // e.g. "DAPI-b-x20-2.oir"
+  const head = Math.max(4, max - tail - 1);
+  return `${name.slice(0, head)}…${name.slice(-tail)}`;
+}

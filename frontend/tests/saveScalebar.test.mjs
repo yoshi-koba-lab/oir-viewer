@@ -22,6 +22,7 @@ registerHooks({
 const {
   defaultSaveScalebarUm, hexToRgb, saveScalebarPreview, saveScalebarVisualScale,
 } = await import('../src/utils/saveScalebar.ts');
+const { formatUm, niceScaleLength } = await import('../src/utils/scalebar.ts');
 
 test('the default length is a round value near 20% of the output width', () => {
   // 2909 px at 0.62 µm/px: 20% is 360 µm, rounded down to 200 µm (322 px, 11%).
@@ -57,4 +58,15 @@ test('colours parse to RGB and fall back to white', () => {
   assert.deepEqual(hexToRgb('#ff00a0'), [255, 0, 160]);
   assert.deepEqual(hexToRgb('00ff00'), [0, 255, 0]);
   assert.deepEqual(hexToRgb('red'), [255, 255, 255]);
+});
+
+test('a scale bar never states a length other than its own', () => {
+  // The same list as in the backend's self-test: both sides write these labels.
+  for (const [um, label] of [
+    [100, '100 µm'], [12.5, '12.5 µm'], [1.25, '1.25 µm'], [1000, '1 mm'], [1049, '1.049 mm'],
+    [1250, '1.25 mm'], [0.5, '500 nm'], [0.0625, '62.5 nm'],
+  ]) assert.equal(formatUm(um), label);
+  // What the automatic length chooses, computed in floating point.
+  assert.deepEqual([0.02, 0.05, 0.2, 2, 50, 200, 5000].map((um) => formatUm(niceScaleLength(um * 1.001))),
+    ['20 nm', '50 nm', '200 nm', '2 µm', '50 µm', '200 µm', '5 mm']);
 });

@@ -19,7 +19,7 @@ registerHooks({
   },
 });
 
-const { useImageStore } = await import('../src/stores/imageStore.ts');
+const { channelsFromMetadata, shownChannels, useImageStore } = await import('../src/stores/imageStore.ts');
 const {
   applyChannelResponseIfCurrent,
   captureChannelRequest,
@@ -99,6 +99,23 @@ test('reset reproduces the fresh file view and keeps the already-correct Z0/T0 p
   assert.equal(store.channels[1].data, second);
   assert.equal(store.imageViewStates.source.channels[0].data, null);
   assert.equal(store.imageViewStates.source.channels[1].data, null);
+});
+
+test('transmitted light starts hidden, unless it is all there is to see', () => {
+  const visible = (types) => channelsFromMetadata({
+    num_channels: types.length, channel_types: types,
+  }).map((channel) => channel.visible);
+  assert.deepEqual(visible(['fluorescence', 'transmitted']), [true, false]);
+  assert.deepEqual(visible(['transmitted']), [true]);
+  assert.deepEqual(visible([]), []);
+});
+
+test('a save starts with the channels on screen, so its merge is the one on screen', () => {
+  const channels = channelsFromMetadata({
+    num_channels: 3, channel_types: ['fluorescence', 'fluorescence', 'transmitted'],
+  });
+  assert.deepEqual(shownChannels(channels), [0, 1]);
+  assert.deepEqual(shownChannels(channels.map((channel) => ({ ...channel, visible: false }))), [0, 1, 2]);
 });
 
 test('reset clears every per-image 2D position/projection but preserves the 3D camera', () => {

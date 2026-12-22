@@ -1,12 +1,10 @@
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useViewStore, type ROITool, type ViewMode } from '../stores/viewStore';
 import { useImageStore } from '../stores/imageStore';
 import { threeDSaveIsBusy, useOperationStore } from '../stores/operationStore';
 import { usePlateStore } from '../stores/plateStore';
-import {
-  openAndReload, openPathBatch, uploadFileBatch, showDefaultViewForActiveImage,
-} from '../hooks/useImageLoader';
-import { chooseFiles, pickedFileInput } from '../utils/api';
+import { openAndReload, showGallery } from '../hooks/useImageLoader';
+import { openWithPicker } from '../hooks/openWithPicker';
 import { SaveDialog } from './SaveDialog';
 import { ProjectionDialog } from './ProjectionDialog';
 import { PlateDialog } from './PlateDialog';
@@ -29,6 +27,7 @@ const viewModes: { id: ViewMode; label: string }[] = [
   { id: '3d', label: '3D' },
   { id: 'split', label: 'Split' },
   { id: 'compare', label: 'Compare' },
+  { id: 'gallery', label: '一覧' },
 ];
 
 interface ToolbarProps {
@@ -47,6 +46,14 @@ export function Toolbar({ fileManagerOpen = false, onToggleFileManager }: Toolba
   const [showOpenDialog, setShowOpenDialog] = useState(false);
   const [plateModal, setPlateModal] = useState<'plate' | 'save' | 'pseudo' | 'saved' | null>(null);
   const [plateSaveCompleted, setPlateSaveCompleted] = useState('');
+  // A plate folder dropped on the window waits here until no other plate dialog
+  // is open: replacing a running export would orphan it.
+  const requestedPlateFolder = usePlateStore((s) => s.requestedFolder);
+  useEffect(() => {
+    if (requestedPlateFolder !== null && plateModal === null && !threeDSaveBusy) {
+      setPlateModal('plate');
+    }
+  }, [requestedPlateFolder, plateModal, threeDSaveBusy]);
   const [showSaveDialog, setShowSaveDialog] = useState(false);
   const [showBulkChannels, setShowBulkChannels] = useState(false);
   const [showProjection, setShowProjection] = useState(false);
@@ -100,40 +107,17 @@ export function Toolbar({ fileManagerOpen = false, onToggleFileManager }: Toolba
     if (threeDSaveIsBusy()) return;
     setOpenError('');
     setOpening(true);
-    try {
-      const picked = await chooseFiles();
-      if (threeDSaveIsBusy()) return;
-      if (picked.cancelled) return;
-      const selected = pickedFileInput(picked);
-      if (!selected) {
-        // Not a cancel, but nothing came back either. Silence here is how a
-        // broken picker looks identical to a working one.
-        report('ファイルが選択されませんでした（ファイル選択ダイアログから何も返りませんでした）');
-        return;
-      }
-      // A native Electron picker returns paths; the browser-safe picker returns
-      // File objects, which must go through the upload endpoint instead.
-      // Present only the last successful image. Mounting Maximum-quality 3D
-      // for every intermediate file would overlap several GB-scale loads.
-      const { lastOpenedId, failures } = selected.kind === 'files'
-        ? await uploadFileBatch(selected.files)
-        : await openPathBatch(selected.paths);
-      if (lastOpenedId) showDefaultViewForActiveImage(lastOpenedId);
-      if (failures.length) {
-        report(failures.map(({ label, message }) => `${label}: ${message}`).join('\n'));
-      } else {
-        setShowOpenDialog(false);
-        setFilePath('');
-      }
-    } catch (e: unknown) {
-      report(e instanceof Error ? e.message : 'Failed to open the file picker');
-    } finally {
-      setOpening(false);
+    const { opened, problem } = await openWithPicker();
+    setOpening(false);
+    if (problem) report(problem);
+    else if (opened) {
+      setShowOpenDialog(false);
+      setFilePath('');
     }
   };
 
   return (
-    <div className="relative bg-[var(--bg-secondary)] border-b border-[var(--border)] px-4 py-1.5 flex items-center gap-4">
+    <div className="relative bg-[var(--bg-secondary)] border-b border-[var(--border)] px-3 py-1.5 flex flex-wrap items-center gap-x-2.5 gap-y-1">
       {/* App name + version */}
       <div className="flex items-baseline gap-1.5 shrink-0 select-none">
         <span className="text-sm font-semibold text-[var(--text-primary)]">OIR Viewer</span>
@@ -301,7 +285,7 @@ export function Toolbar({ fileManagerOpen = false, onToggleFileManager }: Toolba
       {/* Open file dialog */}
       {showOpenDialog && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60">
-          <div className="bg-[var(--bg-secondary)] border border-[var(--border)] rounded-lg p-4 w-[500px] shadow-xl">
+          <div role="dialog" aria-modal="true" aria-label="Open Image File" className="bg-[var(--bg-secondary)] border border-[var(--border)] rounded-lg p-4 w-[500px] shadow-xl">
             <h3 className="text-sm font-bold mb-3">Open Image File</h3>
             <button
               onClick={handleBrowse}
@@ -349,7 +333,7 @@ export function Toolbar({ fileManagerOpen = false, onToggleFileManager }: Toolba
           nothing in 3D/Split/Compare — disable them there instead of leaving a
           lit tool that silently ignores every drag. */}
       <div className="flex items-center gap-1">
-        <span className="text-[10px] text-[var(--text-secondary)] mr-1">Tools</span>
+        <span className="hidden 2xl:inline text-[10px] text-[var(--text-secondary)] mr-1">Tools</span>
         {roiTools.map((tool) => (
           <button
             key={tool.id}
@@ -378,20 +362,26 @@ export function Toolbar({ fileManagerOpen = false, onToggleFileManager }: Toolba
 
       {/* View modes */}
       <div className="flex items-center gap-1">
-        <span className="text-[10px] text-[var(--text-secondary)] mr-1">View</span>
+        <span className="hidden 2xl:inline text-[10px] text-[var(--text-secondary)] mr-1">View</span>
         {viewModes.map((mode) => (
           <button
             key={mode.id}
-            onClick={() => { if (!threeDSaveIsBusy()) setViewMode(mode.id); }}
+            onClick={() => {
+              if (threeDSaveIsBusy()) return;
+              if (mode.id === 'gallery') showGallery();
+              else setViewMode(mode.id);
+            }}
             disabled={threeDSaveBusy || (mode.id === '3d' && (!metadata || metadata.num_z <= 1))}
             className={`px-2 py-1 rounded text-xs transition ${
               viewMode === mode.id
                 ? 'bg-[var(--accent)] text-white'
                 : 'bg-[var(--border)] text-[var(--text-secondary)] enabled:hover:text-white'
             }`}
-            title={mode.id === '3d' && (!metadata || metadata.num_z <= 1)
-              ? 'Zスタックのない画像は3D表示できません'
-              : undefined}
+            title={mode.id === 'gallery'
+              ? '開いている全画像を同じ明るさで並べる (G)'
+              : mode.id === '3d' && (!metadata || metadata.num_z <= 1)
+                ? 'Zスタックのない画像は3D表示できません'
+                : undefined}
           >
             {mode.label}
           </button>
@@ -399,23 +389,17 @@ export function Toolbar({ fileManagerOpen = false, onToggleFileManager }: Toolba
       </div>
       <OrientationMenu />
 
-      {/* Separator */}
-      <div className="w-px h-5 bg-[var(--border)]" />
-
       {/* Merge toggle (only in split mode) */}
       {viewMode === 'split' && (
-        <>
-          <div className="w-px h-5 bg-[var(--border)]" />
-          <label className="flex items-center gap-1.5 text-xs cursor-pointer select-none">
-            <input
-              type="checkbox"
-              checked={showMergeInSplit}
-              onChange={(e) => setShowMergeInSplit(e.target.checked)}
-              className="accent-[var(--accent)]"
-            />
-            <span className="text-[var(--text-secondary)]">Merge</span>
-          </label>
-        </>
+        <label className="flex items-center gap-1.5 text-xs cursor-pointer select-none">
+          <input
+            type="checkbox"
+            checked={showMergeInSplit}
+            onChange={(e) => setShowMergeInSplit(e.target.checked)}
+            className="accent-[var(--accent)]"
+          />
+          <span className="text-[var(--text-secondary)]">Merge</span>
+        </label>
       )}
 
       {/* ROI info */}

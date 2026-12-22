@@ -22,6 +22,21 @@ export function dirnameOf(path: string): string {
   return dir;
 }
 
+/**
+ * Where a save dialog should start: beside the original.
+ *
+ * '' when the image is a copy the app keeps for itself. That copy sits in a
+ * hidden folder, and starting there put finished figures where nobody would
+ * think to look for them.
+ */
+export function defaultOutputDir(
+  source: { source_path?: string; managed_copy?: boolean } | null | undefined,
+): string {
+  if (!source?.source_path || source.managed_copy) return '';
+  const dir = dirnameOf(source.source_path);
+  return /^\/(tmp|private\/var|private\/tmp)(\/|$)/.test(dir) ? '' : dir;
+}
+
 /** The last path segment. */
 export function basenameOf(path: string): string {
   const parts = path.split(SEP);

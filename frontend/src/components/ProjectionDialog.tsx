@@ -9,7 +9,7 @@ import {
 } from '../utils/api';
 import { imageOperationIsBusy, switchToImage, refreshImageList } from '../hooks/useImageLoader';
 import { threeDSaveIsBusy } from '../stores/operationStore';
-import { dirnameOf, filenameProblem, stemOf } from '../utils/paths';
+import { defaultOutputDir, filenameProblem, stemOf } from '../utils/paths';
 import { OverwriteConfirm } from './SaveDialog';
 
 interface Props {
@@ -73,13 +73,7 @@ export function ProjectionDialog({ open, onClose }: Props) {
       selected?.id === activeImageId ? currentT + 1 : 1,
     ));
     // Default to the selected source, which may differ from the active Z=1 tab.
-    const selectedSource = selected?.source_path ?? metadata.source_path;
-    if (selectedSource) {
-      const dir = dirnameOf(selectedSource);
-      if (dir && !dir.startsWith('/tmp') && !dir.startsWith('/private/var') && !dir.startsWith('/private/tmp')) {
-        setOutputDir(dir);
-      }
-    }
+    setOutputDir(defaultOutputDir(selected ?? metadata) || '~/Desktop');
     setBaseName(defaultProjectionName(selected?.filename ?? metadata.filename, 'max'));
     setNameEdited(false);
     setConflict(null);
@@ -111,7 +105,7 @@ export function ProjectionDialog({ open, onClose }: Props) {
   if (eligibleImages.length === 0) {
     return (
       <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60">
-        <div className="bg-[var(--bg-secondary)] border border-[var(--border)] rounded-lg p-5 w-[400px] shadow-xl">
+        <div role="dialog" aria-modal="true" aria-label="Z Projection" className="bg-[var(--bg-secondary)] border border-[var(--border)] rounded-lg p-5 w-[400px] shadow-xl">
           <h3 className="text-sm font-bold mb-3 text-[var(--text-primary)]">Z Projection</h3>
           <p className="text-xs text-[var(--text-secondary)] mb-4">
             Zスライスが2枚以上の画像がありません。
@@ -308,7 +302,7 @@ export function ProjectionDialog({ open, onClose }: Props) {
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60">
-      <div className="bg-[var(--bg-secondary)] border border-[var(--border)] rounded-lg p-5 w-[480px] max-h-[90vh] overflow-y-auto shadow-xl">
+      <div role="dialog" aria-modal="true" aria-label="Z Projection" className="bg-[var(--bg-secondary)] border border-[var(--border)] rounded-lg p-5 w-[480px] max-h-[90vh] overflow-y-auto shadow-xl">
         <h3 className="text-sm font-bold mb-4 text-[var(--text-primary)]">Z Projection</h3>
         {cropRect && cropCurrent ? (
           <p className="-mt-2 mb-3 rounded border border-emerald-500/40 bg-emerald-500/10 px-2 py-1 text-[10px] leading-relaxed text-emerald-200">

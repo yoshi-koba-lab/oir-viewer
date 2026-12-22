@@ -35,12 +35,18 @@ export function niceScaleLength(targetUm: number): number {
   return (frac >= 5 ? 5 : frac >= 2 ? 2 : 1) * pow;
 }
 
-/** mm above 1000 µm, nm below 1 µm, so the number stays readable at any zoom. */
+/**
+ * mm above 1000 µm, nm below 1 µm, so the number stays readable at any zoom.
+ *
+ * All its digits (six at most): rounded to one decimal, a bar of 1250 µm said
+ * "1.3 mm" on screen and "1.2 mm" in the saved file.
+ */
 export function formatUm(um: number): string {
   if (!(um > 0)) return '';
-  if (um >= 1000) return `${(um / 1000).toFixed(um % 1000 === 0 ? 0 : 1)} mm`;
-  if (um >= 1) return `${um % 1 === 0 ? um : um.toFixed(1)} µm`;
-  return `${(um * 1000).toFixed(0)} nm`;
+  const digits = (value: number) => String(Number(value.toPrecision(6)));
+  if (um >= 1000) return `${digits(um / 1000)} mm`;
+  if (um >= 1) return `${digits(um)} µm`;
+  return `${digits(um * 1000)} nm`;
 }
 
 /**
@@ -183,6 +189,37 @@ export function scalebarPlacement(
     x: clamp(x, pad, Math.max(pad, viewW - barW - pad)),
     baseline: clamp(baseline, pad + blockH, Math.max(pad + blockH, viewH - pad)),
   };
+}
+
+/**
+ * Placement of the same bar in a frame saved at `scale` device pixels per CSS
+ * pixel, `cut` being the output's origin in that frame.
+ *
+ * `rect` is the rectangle the on-screen overlay used, in CSS pixels. Taking it
+ * from the caller unscaled is the point: the overlay and the file must read a
+ * dragged position against the same image, or the bar lands somewhere else.
+ */
+export function exportScalebarPlacement(
+  rect: { x: number; y: number; w: number; h: number } | undefined,
+  pos: ScalebarPos | null,
+  bar: { um: number; px: number },
+  outW: number,
+  outH: number,
+  scale: number,
+  cut: { x: number; y: number } = { x: 0, y: 0 },
+  pad = 14,
+): { x: number; baseline: number } {
+  return scalebarPlacement(
+    rect
+      ? { x: rect.x * scale - cut.x, y: rect.y * scale - cut.y, w: rect.w * scale, h: rect.h * scale }
+      : { x: 0, y: 0, w: outW, h: outH },
+    pos,
+    outW,
+    outH,
+    Math.max(bar.px * scale, scalebarLabelWidth(bar.um, scale)),
+    SCALEBAR_BLOCK_H * scale,
+    pad * scale,
+  );
 }
 
 /** Inverse of scalebarPlacement: a screen point back to image fractions. */

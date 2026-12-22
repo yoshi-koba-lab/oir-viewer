@@ -1,17 +1,18 @@
-import { useRef, useEffect, useCallback, useState } from 'react';
+import { useRef, useEffect, useCallback, useMemo, useState } from 'react';
 import { useImageStore, type ChannelState } from '../stores/imageStore';
 import { useViewStore } from '../stores/viewStore';
 import { fetchAllChannelsBin, fetchMetadata, type ImageMetadata } from '../utils/api';
 import { scalebarMetrics } from '../utils/scalebar';
 import { ScalebarOverlay } from './ScalebarOverlay';
-import { displayScaleFor, planeMax } from '../utils/intensity';
+import { compositeCanvas } from '../utils/composite';
+import { channelsForPlane, withTabWindows } from '../utils/tabLook';
 import { ScalebarSettings } from './ScalebarSettings';
 
 /** Per-image data loaded independently for comparison. */
 interface CompareImageData {
   id: string;
   metadata: ImageMetadata;
-  channels: ChannelState[];
+  channels: readonly ChannelState[];
   /** Which plane these pixels came from (see loadKeyFor). */
   loadKey: string;
 }
@@ -78,8 +79,10 @@ function CompareLoadingIndicator({ compact = false }: { compact?: boolean }) {
 
 export function CompareView() {
   const imageList = useImageStore((s) => s.imageList);
-  const activeChannels = useImageStore((s) => s.channels);
   const { compareImageIds, setCompareImageIds } = useViewStore();
+  // Read for their change only: `withTabWindows` looks them up per image.
+  const shownChannels = useImageStore((s) => s.channels);
+  const tabStates = useImageStore((s) => s.imageViewStates);
 
   const [imageDataMap, setImageDataMap] = useState<Record<string, CompareImageData>>({});
   const [showPicker, setShowPicker] = useState(false);
@@ -96,6 +99,8 @@ export function CompareView() {
 
   // Per-panel view states (always used — never reset on mode switch)
   const [panelViews, setPanelViews] = useState<Record<string, PanelView>>({});
+  // Show every panel through the first panel's Min/Max instead of its tab's own.
+  const [matchFirst, setMatchFirst] = useState(false);
   // View lock: when true, pan/zoom is locked (won't respond to drag/scroll)
   const [viewLocked, setViewLocked] = useState(false);
 
@@ -296,26 +301,9 @@ export function CompareView() {
           });
           if (cancelled) return;
           setImageDataMap(prev => {
-            const prevImg = prev[id];
-            const channels: ChannelState[] = [];
-            for (let c = 0; c < meta.num_channels; c++) {
-              const chData = resp.channels.find(ch => ch.channel === c);
-              // Carry the panel's own channel setup across a Z change; only pixels
-              // and auto levels come from the new plane.
-              const ref = prevImg?.channels[c] ?? activeChannels[c];
-              channels.push({
-                visible: ref?.visible ?? true,
-                color: ref?.color ?? [255, 255, 255],
-                min: chData?.auto_min ?? 0,
-                max: chData?.auto_max ?? 65535,
-                autoMin: chData?.auto_min ?? 0,
-                autoMax: chData?.auto_max ?? 65535,
-                data: chData ? chData.data : null,
-                hasLevels: !!chData,
-                displayMax: chData ? displayScaleFor(planeMax(chData.data), meta.bit_depth) : 0,
-                controlMax: chData ? displayScaleFor(planeMax(chData.data), meta.bit_depth) : 0,
-              });
-            }
+            // The panel keeps its own setup across a Z change; a new panel starts
+            // in the look of its tab.
+            const channels = channelsForPlane(id, meta, resp, prev[id]?.channels);
             return { ...prev, [id]: { id, metadata: meta, channels, loadKey: key } };
           });
           clearLoadError(id);
@@ -459,6 +447,27 @@ export function CompareView() {
     setPanelViews(prev => ({ ...prev, [id]: { ...DEFAULT_VIEW } }));
   }, []);
 
+  // What each panel draws. Memoised because a panel re-composites whenever its
+  // channel array changes identity.
+  const firstId = compareImageIds[0];
+  const shownImages = useMemo(() => {
+    const own = Object.fromEntries(Object.entries(imageDataMap).map(
+      ([id, img]) => [id, { ...img, channels: withTabWindows(id, img.channels) }]));
+    const reference = matchFirst && firstId ? own[firstId] : null;
+    if (!reference) return own;
+    return Object.fromEntries(Object.entries(own).map(([id, img]) => [
+      id,
+      id === firstId ? img : {
+        ...img,
+        channels: img.channels.map((ch, c) => {
+          const lead = reference.channels[c];
+          return lead ? { ...ch, min: lead.min, max: lead.max } : ch;
+        }),
+      },
+    ]));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [imageDataMap, matchFirst, firstId, shownChannels, tabStates]);
+
   // Compute grid layout: keep small counts in a single row for easier comparison
   const n = compareImageIds.length;
   const cols = n <= 1 ? 1 : n <= 3 ? n : n === 4 ? 2 : 3;
@@ -492,7 +501,7 @@ export function CompareView() {
         }}
       >
         {compareImageIds.map(id => {
-          const imgData = imageDataMap[id];
+          const imgData = shownImages[id];
           const err = loadErrors[id];
           const filename = imageList.find(i => i.id === id)?.filename ?? id;
           // Label the plane whose pixels are on screen, not the requested one —
@@ -715,6 +724,20 @@ export function CompareView() {
               <span className="text-xs">{channelNames[i] || `Ch${i}`}</span>
             </div>
           ))}
+          <label className="mt-2 flex cursor-pointer select-none items-start gap-1.5 text-[10px] leading-tight text-[var(--text-secondary)]">
+            <input
+              type="checkbox"
+              checked={matchFirst}
+              onChange={(e) => setMatchFirst(e.target.checked)}
+              className="mt-px accent-[var(--accent)]"
+            />
+            <span>
+              明るさを1枚目に揃える
+              <span className="block text-[9px] opacity-70">
+                {matchFirst ? '全パネルが1枚目の Min/Max' : '各タブで設定した Min/Max'}
+              </span>
+            </span>
+          </label>
         </div>
 
         {/* Image list with reorder + select */}
@@ -853,49 +876,24 @@ function ComparePanel({
   // through every panel.
   const scalebarUm = useViewStore((s) => s.scalebarUm);
   const canvasRef = useRef<HTMLCanvasElement>(null);
-  const compositeRef = useRef<OffscreenCanvas | null>(null);
   const isPanning = useRef(false);
   const lastMouse = useRef({ x: 0, y: 0 });
-  // Bumped to trigger a redraw when the composite or canvas size changes.
+  // Bumped to trigger a redraw when the canvas size changes.
   const [drawTick, setDrawTick] = useState(0);
 
   const { metadata, channels } = imageData;
 
-  // Composite pixels → offscreen canvas. Runs only when pixel data/levels change,
-  // NOT on every pan/zoom — keeps interaction smooth for large images.
-  useEffect(() => {
-    const { width, height } = metadata;
-    const offscreen = new OffscreenCanvas(width, height);
-    const offCtx = offscreen.getContext('2d')!;
-    const imageDataObj = offCtx.createImageData(width, height);
-    const pixels = imageDataObj.data;
-
-    for (const ch of channels) {
-      if (!ch.visible || !ch.data) continue;
-      const [r, g, b] = ch.color;
-      const range = ch.max - ch.min;
-      const invRange = range > 0 ? 1 / range : 0;
-
-      for (let i = 0; i < width * height; i++) {
-        const norm = Math.min(1, Math.max(0, (ch.data[i] - ch.min) * invRange));
-        const idx = i * 4;
-        pixels[idx] = Math.min(255, pixels[idx] + norm * r);
-        pixels[idx + 1] = Math.min(255, pixels[idx + 1] + norm * g);
-        pixels[idx + 2] = Math.min(255, pixels[idx + 2] + norm * b);
-        pixels[idx + 3] = 255;
-      }
-    }
-
-    offCtx.putImageData(imageDataObj, 0, 0);
-    compositeRef.current = offscreen;
-    setDrawTick(t => t + 1);
-  }, [channels, metadata]);
+  // Runs only when pixel data/levels change, NOT on every pan/zoom — keeps
+  // interaction smooth for large images.
+  const composite = useMemo(
+    () => compositeCanvas(channels, metadata.width, metadata.height),
+    [channels, metadata],
+  );
 
   // Draw offscreen → visible canvas. Cheap; runs on pan/zoom/resize.
   useEffect(() => {
     const canvas = canvasRef.current;
-    const offscreen = compositeRef.current;
-    if (!canvas || !offscreen) return;
+    if (!canvas || !composite) return;
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
 
@@ -913,8 +911,8 @@ function ComparePanel({
     const drawH = height * zoom;
     const dx = cw / 2 - drawW / 2 + panX;
     const dy = chh / 2 - drawH / 2 + panY;
-    ctx.drawImage(offscreen, dx, dy, drawW, drawH);
-  }, [zoom, panX, panY, metadata, drawTick]);
+    ctx.drawImage(composite, dx, dy, drawW, drawH);
+  }, [composite, zoom, panX, panY, metadata, drawTick]);
 
   // Redraw on container resize.
   useEffect(() => {

@@ -26,7 +26,11 @@ export async function describeHttpError(res: Response, what: string): Promise<st
   if (text) {
     try {
       const body = JSON.parse(text);
-      detail = body.error || body.detail || '';
+      // A request the backend's own checks refuse is described by a list.
+      detail = body.error || (Array.isArray(body.detail)
+        ? body.detail.map((item: { loc?: unknown[]; msg?: string }) => (
+          `${item.loc?.slice(1).join('.') ?? ''} ${item.msg ?? ''}`)).join(' / ')
+        : body.detail) || '';
     } catch {
       detail = text.slice(0, 200);
     }
@@ -111,6 +115,8 @@ export interface ImageMetadata {
   warning?: string;
   /** Display orientation the backend currently applies; width/height already reflect it. */
   orientation?: Orientation;
+  /** True when this is the app's own upload copy rather than a file the user keeps. */
+  managed_copy?: boolean;
 }
 
 export interface ImageListItem {
@@ -126,6 +132,7 @@ export interface ImageListItem {
   height: number;
   active: boolean;
   orientation?: Orientation;
+  managed_copy?: boolean;
 }
 
 export interface ChannelData {
@@ -422,6 +429,59 @@ export async function fetchAllChannelsBin(opts: FetchChannelsOpts): Promise<AllC
   return { width, height, channels };
 }
 
+/** One open image, small, for the views that show many images at once. */
+export interface Overview {
+  metadata: ImageMetadata;
+  width: number;
+  height: number;
+  /** Auto Min/Max of the full-size plane, per channel. */
+  levels: [number, number][];
+  /** Largest raw value of the full-size plane, per channel. */
+  maxima: number[];
+  /** Raw values, averaged down to `width` x `height`. */
+  planes: Uint16Array[];
+}
+
+export interface OverviewRequest {
+  id: string;
+  /** Longest side of the picture, in pixels. */
+  size: number;
+  mip: boolean;
+  /** 0-based; ignored for a MIP. */
+  z: number;
+  t: number;
+}
+
+/** Layout: u32 header length, JSON header, then the u16 planes, little-endian. */
+export async function fetchOverview(request: OverviewRequest): Promise<Overview> {
+  const { id, size, mip, z, t } = request;
+  const query = new URLSearchParams({
+    size: String(size), mip: String(mip), z: String(z), t: String(t),
+  });
+  const what = '一覧用の画像を取得できません';
+  let res: Response;
+  try {
+    res = await fetch(`${BASE}/api/images/${encodeURIComponent(id)}/overview?${query}`);
+  } catch (e) {
+    throw new Error(`${what}: サーバーに到達できません（${e instanceof Error ? e.message : e}）`);
+  }
+  if (!res.ok) throw new Error(await describeHttpError(res, what));
+  const body = await res.arrayBuffer();
+  const headerLength = new DataView(body).getUint32(0, true);
+  const header = JSON.parse(new TextDecoder().decode(new Uint8Array(body, 4, headerLength)));
+  const length = header.width * header.height;
+  return {
+    metadata: header.image,
+    width: header.width,
+    height: header.height,
+    levels: header.levels,
+    maxima: header.maxima,
+    planes: header.levels.map((_: unknown, c: number) => (
+      new Uint16Array(body, 4 + headerLength + c * length * 2, length)
+    )),
+  };
+}
+
 export async function fetchHistogram(c: number, z: number, t: number): Promise<HistogramData> {
   return getJson<HistogramData>(`/api/histogram?c=${c}&z=${z}&t=${t}`, 'ヒストグラムの取得に失敗');
 }
@@ -475,11 +535,52 @@ export function pickedFileInput(response: ChooseFilesResponse): PickedFileInput 
 interface ElectronAPI {
   chooseFiles(): Promise<ChooseFilesResponse>;
   chooseFolder(): Promise<ChooseFolderResponse>;
+  /** Where a dropped File lives on disk; '' when it is not backed by one. */
+  pathForFile?(file: File): string;
+  /** Menu items the page carries out. Returns how to stop listening. */
+  onMenuCommand?(run: (command: string) => void): () => void;
 }
 
 function shell(): ElectronAPI | null {
   if (typeof window === 'undefined') return null;
   return (window as unknown as { electronAPI?: ElectronAPI }).electronAPI ?? null;
+}
+
+export const onMenuCommand = (run: (command: string) => void): (() => void) => (
+  shell()?.onMenuCommand?.(run) ?? (() => {})
+);
+
+/** Whether dropped files can be opened where they are instead of as copies. */
+export const canOpenInPlace = (): boolean => typeof shell()?.pathForFile === 'function';
+
+export interface DroppedInput {
+  /** Files with a place on disk, to be opened there. */
+  paths: string[];
+  /** Files known only by their contents, which can only be uploaded. */
+  uploads: File[];
+}
+
+/** Separate dropped files the shell can locate from those it cannot. */
+export function locateDroppedFiles(files: readonly File[]): DroppedInput {
+  const pathForFile = shell()?.pathForFile;
+  const result: DroppedInput = { paths: [], uploads: [] };
+  for (const file of files) {
+    const path = pathForFile ? pathForFile(file) : '';
+    if (path) result.paths.push(path);
+    else result.uploads.push(file);
+  }
+  return result;
+}
+
+export interface ResolvedDrop {
+  files: string[];
+  plates: string[];
+  skipped: { name: string; reason: string }[];
+}
+
+/** Ask what a drop amounts to: images, plate folders, and what cannot be opened. */
+export async function resolveDrop(paths: readonly string[]): Promise<ResolvedDrop> {
+  return postJson<ResolvedDrop>('/api/drop/resolve', { paths }, 'ドロップした項目を確認できません');
 }
 
 const BROWSER_IMAGE_ACCEPT = [
@@ -703,6 +804,76 @@ export async function saveImages(
   onProgress?: (progress: ExportJobProgress) => void,
 ): Promise<SaveResponse> {
   return runExportJob<SaveResponse>('/api/save/jobs', req, '保存', onProgress);
+}
+
+/* ---- Figure panels ---- */
+
+/** One picture of a figure: a single channel, or several merged. */
+export interface FigureCell {
+  image_id: string;
+  channels: { channel: number; color: [number, number, number]; min: number; max: number }[];
+  /** Printed above the picture. */
+  label?: string;
+  scalebar: boolean;
+}
+
+/** A labelled grid of open images, filled row by row. */
+export interface FigureRequest {
+  cells: FigureCell[];
+  columns: number;
+  column_labels: string[];
+  row_labels: string[];
+  legend: { label: string; color: [number, number, number] }[];
+  mip: boolean;
+  /** 0-based; ignored for a MIP. */
+  z: number;
+  t: number;
+  width_mm: number;
+  font_pt: number;
+  gap_mm: number;
+  scalebar: {
+    um: number;
+    color: [number, number, number];
+    text: boolean;
+    pos: { fx: number; fy: number } | null;
+  } | null;
+  /** Longest side of each picture; null keeps every pixel. */
+  max_px: 512 | 1024 | null;
+  format: 'pdf' | 'tiff' | 'png';
+  channel_labels: string[];
+  image_labels: Record<string, string>;
+}
+
+export interface FigurePreview {
+  png_b64: string;
+  width_mm: number;
+  height_mm: number;
+  /** Size of the figure as a TIFF or PNG. */
+  width_px: number;
+  height_px: number;
+  dpi: number;
+  /** Why it cannot be saved like this; '' when it can. */
+  problem: string;
+}
+
+export function previewFigure(request: FigureRequest, previewWidth: number): Promise<FigurePreview> {
+  return postJson<FigurePreview>(
+    '/api/figure/preview', { ...request, preview_width: previewWidth }, '図のプレビューを作れません',
+  );
+}
+
+export function saveFigure(
+  request: FigureRequest & {
+    output_dir: string;
+    basename: string;
+    /** Note source files, planes and ranges in the file. */
+    record: boolean;
+    overwrite: boolean;
+    expected_revisions: Record<string, string>;
+  },
+  onProgress?: (progress: ExportJobProgress) => void,
+): Promise<SaveResponse> {
+  return runExportJob<SaveResponse>('/api/figure/jobs', request, '図の保存', onProgress);
 }
 
 export interface ProjectionRequest {

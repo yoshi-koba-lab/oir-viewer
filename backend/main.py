@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import io
 import sys
 import os
+import stat
 import tempfile
 import threading
 import shutil
@@ -14,6 +16,9 @@ import uuid
 import unicodedata
 import operator
 from collections.abc import Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, replace
+from typing import Literal
 
 
 def _force_utf8_stdio() -> None:
@@ -49,21 +54,27 @@ import math
 import re
 import time
 from fastapi import FastAPI, Query, UploadFile, File, HTTPException
+from fastapi.encoders import jsonable_encoder
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from reader import (
     ImageMetadata, ImageReader, describe_runtime, prewarm_jvm as _prewarm_jvm, selftest,
 )
 from source_state import snapshot_source
 from processor import (
-    adjust_contrast, auto_contrast, auto_contrast_from_counts, compute_histogram,
+    adjust_contrast, auto_contrast, compute_histogram,
     to_png_bytes,
 )
 from roi import line_profile, measure_roi
+import drop_paths
+import figure
+import oir_container
+import overview
 import plate
 import view_settings
+import volume
 from reader import IDENTITY_ORIENTATION, selftest_orientation, validate_orientation
 
 # Multi-image state: id -> ImageReader
@@ -341,6 +352,13 @@ def _selftest_session() -> int:
             or _selftest_volume_memory_plan()
             or view_settings.selftest()
             or selftest_orientation()
+            or oir_container.selftest()
+            or drop_paths.selftest()
+            or overview.selftest()
+            or volume.selftest()
+            or _selftest_overview_api()
+            or figure.selftest()
+            or _selftest_figure_api()
             or _selftest_image_order()
             or _selftest_save_scalebar()
             or _selftest_view_settings_api())
@@ -958,6 +976,31 @@ def add_image(reader: ImageReader) -> str:
     return img_id
 
 
+def _is_managed_copy(source_path: str) -> bool:
+    """Whether this image is the app's own upload copy, not a file the user keeps.
+
+    A browser drop has no path, so its bytes are stored under UPLOADS_DIR. That
+    folder is hidden, and offering it as the place to save figures put finished
+    exports where nobody would find them again.
+
+    Decided from the path alone. Every list of the open images asks this for
+    each of them, and one look at a slow network drive per image adds up.
+    """
+    if not source_path:
+        return False
+    root, path = (os.path.normcase(os.path.abspath(p)) for p in (UPLOADS_DIR, source_path))
+    return path.startswith(root + os.sep)
+
+
+def _metadata_payload(metadata: ImageMetadata, **extra) -> dict:
+    """Image metadata as the frontend receives it."""
+    return {
+        **metadata.to_dict(),
+        "managed_copy": _is_managed_copy(metadata.source_path),
+        **extra,
+    }
+
+
 def _open_image_with_source(
     source_path: str, source_identity: str, source_revision: str,
 ) -> tuple[str, ImageReader] | None:
@@ -1011,7 +1054,7 @@ def activate_image(image_id: str):
         traceback.print_exc()
         return JSONResponse(status_code=400, content={"error": _describe(e)})
     # A newly loaded tab was budgeted before the reservation was released.
-    return reader.metadata.to_dict()
+    return _metadata_payload(reader.metadata)
 
 
 @app.delete("/api/images/{image_id}")
@@ -1080,6 +1123,7 @@ def _image_list_payload() -> list[dict]:
             "width": meta.width,
             "height": meta.height,
             "orientation": dict(meta.orientation),
+            "managed_copy": _is_managed_copy(meta.source_path),
             "active": img_id == snapshot_active,
         }
         for img_id, meta in snapshot
@@ -1295,7 +1339,7 @@ def delete_view_settings(image_id: str):
         reader.set_orientation(IDENTITY_ORIENTATION)
         return {
             "deleted": deleted,
-            "metadata": {**reader.metadata.to_dict(), "id": image_id},
+            "metadata": _metadata_payload(reader.metadata, id=image_id),
         }
     except Exception as e:
         return JSONResponse(status_code=500, content={"error": _describe(e)})
@@ -1321,7 +1365,7 @@ def put_orientation(image_id: str, req: OrientationRequest):
     try:
         raw = req.model_dump() if hasattr(req, "model_dump") else req.dict()
         reader.set_orientation(validate_orientation(raw))
-        return {**reader.metadata.to_dict(), "id": image_id}
+        return _metadata_payload(reader.metadata, id=image_id)
     except ValueError as e:
         return JSONResponse(status_code=422, content={"error": _describe(e)})
     except Exception as e:
@@ -1510,14 +1554,14 @@ def open_file(path: str = Query(...)):
                 _touch(img_id)
             _ensure_reader_ready_reserved(r, img_id)
             _save_session()
-            return {**r.metadata.to_dict(), "id": img_id, "reused": True}
+            return _metadata_payload(r.metadata, id=img_id, reused=True)
         r = ImageReader()
         # Target locks are taken first. No code may acquire a target lock while
         # holding this reservation; projection releases it before publication.
         with _memory_heavy_reservation():
             r.load_file(path)
             img_id = add_image(r)
-        return {**r.metadata.to_dict(), "id": img_id, "reused": False}
+        return _metadata_payload(r.metadata, id=img_id, reused=False)
     except Exception as e:
         # str(e) alone is what the UI shows, and for a JVM or Bio-Formats
         # failure that is often a bare class name. The traceback goes to the
@@ -1528,6 +1572,20 @@ def open_file(path: str = Query(...)):
         _release_process_target_locks(process_locks)
         for lock in reversed(locks):
             lock.release()
+
+
+class DropRequest(BaseModel):
+    paths: list[str]
+
+
+@app.post("/api/drop/resolve")
+def resolve_drop(req: DropRequest):
+    """Sort dropped paths into images, plate folders and leftovers. Opens nothing."""
+    try:
+        return drop_paths.resolve(req.paths)
+    except Exception as e:
+        traceback.print_exc()
+        return JSONResponse(status_code=400, content={"error": _describe(e)})
 
 
 def _safe_upload_name(raw: str | None) -> str:
@@ -1580,7 +1638,7 @@ def upload_file(file: UploadFile = File(...)):
                 r.load_file(dest)
                 r.metadata.filename = base
                 img_id = add_image(r)
-            return {**r.metadata.to_dict(), "id": img_id}
+            return _metadata_payload(r.metadata, id=img_id)
         finally:
             _release_process_target_locks(process_locks)
             for lock in reversed(locks):
@@ -1614,7 +1672,7 @@ def get_metadata(id: str | None = Query(None)):
             # the reader just established so even the lightweight tab list is
             # corrected on the next launch.
             _save_session()
-        return {**r.metadata.to_dict(), "id": image_id}
+        return _metadata_payload(r.metadata, id=image_id)
     except Exception as e:
         return JSONResponse(status_code=400, content={"error": _describe(e)})
 
@@ -1750,6 +1808,150 @@ def get_all_channels_bin(
             return Response(content=payload, media_type="application/octet-stream")
     except Exception as e:
         return JSONResponse(status_code=400, content={"error": str(e)})
+
+
+#: Small pictures already built, within a fixed budget: about a hundred
+#: five-channel images at the usual size.
+_overviews = overview.ResponseCache(256 * 1024 * 1024)
+
+
+@app.get("/api/images/{image_id}/overview")
+def get_overview(
+    image_id: str,
+    size: int = Query(512, ge=overview.MIN_SIZE, le=overview.MAX_SIZE),
+    z: int = Query(0),
+    t: int = Query(0),
+    mip: bool = Query(False),
+    proj: bool = Query(False),
+    proj_method: str = Query("max"),
+    proj_z_from: int = Query(0),
+    proj_z_to: int = Query(-1),
+):
+    """A small raw-value picture of one open image (see overview.py)."""
+    with _state_lock:
+        reader = images.get(image_id)
+    if reader is None:
+        return JSONResponse(status_code=404, content={"error": "Image not found"})
+    try:
+        body = _overview_body(
+            image_id, reader, size, z=z, t=t, mip=mip, proj=proj,
+            proj_method=proj_method, proj_z_from=proj_z_from, proj_z_to=proj_z_to,
+        )
+        return Response(content=body, media_type="application/octet-stream")
+    except Exception as e:
+        return JSONResponse(status_code=400, content={"error": _describe(e)})
+
+
+def _plane_spec(meta: ImageMetadata, *, z: int, t: int, mip: bool, proj: bool = False,
+                proj_method: str = "max", proj_z_from: int = 0,
+                proj_z_to: int = -1) -> overview.PlaneSpec:
+    return overview.PlaneSpec.resolve(
+        num_z=meta.num_z, num_t=meta.num_t, z=z, t=t, mip=mip, proj=proj,
+        proj_method=proj_method, proj_z_from=proj_z_from, proj_z_to=proj_z_to,
+    )
+
+
+def _overview_body(image_id: str, reader: ImageReader, size: int, **plane) -> bytes:
+    """The small picture, from the store when it was built before."""
+    def request_key() -> tuple[tuple, overview.PlaneSpec]:
+        meta = reader.metadata
+        spec = _plane_spec(meta, **plane)
+        turned = tuple(sorted(reader.orientation.items()))
+        return (image_id, meta.source_identity, meta.source_revision, turned, spec, size), spec
+
+    # Known already: no pixels to load and nothing to wait for.
+    body = _overviews.get(request_key()[0]) if reader._metadata_authoritative else None
+    if body is None:
+        # Deliberately not marked as recently used. Once built, the picture is
+        # kept here, so these pixels are the first ones worth dropping.
+        with _reader_ready_reservation(reader, image_id):
+            while True:
+                orientation = reader.orientation
+                key, spec = request_key()
+                body = overview.build(reader, spec, size, {
+                    "image": jsonable_encoder(_metadata_payload(reader.metadata, id=image_id)),
+                })
+                # Turned while it was being built, or turned and turned back:
+                # some channels could show it one way and some the other.
+                if reader.orientation is orientation:
+                    break
+        _overviews.put(key, body)
+    return body
+
+
+def _selftest_reader(name: str) -> ImageReader:
+    """A small open image without a file: 2 channels, 4 planes, 260 x 200 pixels."""
+    reader = ImageReader()
+    reader.data = np.random.default_rng(5).integers(
+        0, 4096, size=(1, 2, 4, 200, 260), dtype=np.uint16)
+    reader.metadata = ImageMetadata(
+        filename=f"{name}.tif", source_identity=f"identity-{name}", source_revision="revision",
+        num_channels=2, num_z=4, num_t=1, width=260, height=200,
+        pixel_size_x=0.5, pixel_size_y=0.5, channel_names=["CH1", "CH2"],
+        channel_types=["fluorescence"] * 2)
+    reader._metadata_authoritative = True
+    return reader
+
+
+def _turn_while_read(reader: ImageReader) -> None:
+    """Make the next read of the second channel see `reader` turned, and back again."""
+    read, pending = reader.get_slice, [True]
+
+    def get_slice(channel: int, z: int, t: int) -> np.ndarray:
+        if channel != 1 or not pending:
+            return read(channel, z, t)
+        pending.clear()
+        reader.set_orientation({"rotation": 180})
+        plane = read(channel, z, t).copy()
+        reader.set_orientation(IDENTITY_ORIENTATION)
+        return plane
+    reader.get_slice = get_slice
+
+
+def _selftest_overview_api() -> int:
+    """A built picture outlives its pixels, and never outlives its orientation."""
+    global images, active_id, _lru, _overviews
+    saved = images, active_id, _lru, _overviews
+    try:
+        reader = _selftest_reader("a")
+        meta = reader.metadata
+        images, active_id, _lru = {"a": reader}, "a", ["a"]
+        _overviews = overview.ResponseCache(64 * 1024 * 1024)
+
+        def ask(**kw):
+            query = dict(size=64, z=0, t=0, mip=True, proj=False, proj_method="max",
+                         proj_z_from=0, proj_z_to=-1)
+            return get_overview("a", **{**query, **kw})
+
+        # Half turned: one channel upside down, and the same orientation before and after.
+        _turn_while_read(reader)
+        halfway = overview.decode(bytes(ask(size=260, z=2, mip=False).body))[1]
+        if not np.array_equal(halfway, reader.data[0, :, 2]):
+            raise AssertionError("a picture mixes two orientations")
+
+        first = ask()
+        header, planes = overview.decode(bytes(first.body))
+        if (first.status_code != 200 or header["image"]["id"] != "a"
+                or planes.shape[0] != meta.num_channels or max(planes.shape[1:]) != 64):
+            raise AssertionError("the first picture is not the requested one")
+        reader.data, reader.deferred_path = None, None
+        if bytes(ask().body) != bytes(first.body):
+            raise AssertionError("a built picture was not reused")
+        if ask(z=1, mip=False).status_code != 400:
+            raise AssertionError("another plane was answered without its pixels")
+        reader.set_orientation({"rotation": 90, "flipH": False, "flipV": False})
+        if ask().status_code != 400:
+            raise AssertionError("a picture from before the rotation was served")
+        if get_overview("gone", size=64).status_code != 404:
+            raise AssertionError("an unknown image was accepted")
+    except Exception as e:
+        print(f"selftest FAILED: overview API -> {type(e).__name__}: {e}", flush=True)
+        return 29
+    finally:
+        images, active_id, _lru, _overviews = saved
+    print("selftest: overview API OK (kept without pixels, bound to plane and orientation)",
+          flush=True)
+    return 0
 
 
 @app.get("/api/mip")
@@ -1931,11 +2133,6 @@ def get_volume(
         _MEMORY_HEAVY_LOCK.release()
 
 
-#: Distinct values a uint16 pixel can take, which is the length of the histogram
-#: the streaming volume path accumulates instead of keeping the pixels. Every
-#: reader path ends at uint16 (reader._to_uint16), so this covers all of them.
-_U16_LEVELS = 65536
-
 # One response body can be 1.7 GB at the real acquisition's source resolution.
 # This alias documents the response-lifetime use while making it the same gate
 # as source decode, plate volume and projection work. It is held until the body
@@ -2006,13 +2203,12 @@ def _volume_memory_plan(
     resized = (out_h, out_w, out_z) != (h, w, n_z)
     # One uint16 output channel plus the uint16 histogram. Channels are processed
     # serially, so this never multiplies by send_c.
-    server_stage_bytes = (_U16_LEVELS * np.dtype(np.int64).itemsize
+    server_stage_bytes = (volume.LEVELS * np.dtype(np.int64).itemsize
                           + (2 * channel_bytes if resized else 0))
     # `_resize_plane` can hold float32 source/filter/output planes together;
-    # packing to uint8 holds one additional float32 output plane at full size.
-    plane_work_bytes = ((8 * h * w + 4 * out_h * out_w)
-                        if (out_h, out_w) != (h, w)
-                        else 4 * out_h * out_w)
+    # packing to uint8 looks each pixel up through an int64 index plane.
+    plane_work_bytes = volume.workers(h, w) * (
+        (8 * h * w + 4 * out_h * out_w) if (out_h, out_w) != (h, w) else 8 * h * w)
     source_bytes = n_t * n_c * n_z * h * w * np.dtype(np.uint16).itemsize
     resident = max(0, min(int(source_resident_bytes), source_bytes))
     key_payload = json.dumps({
@@ -2282,8 +2478,8 @@ def get_volume_bin(
     2026-08-07 the packaged v1.5.0 backend died with no traceback and no crash
     report immediately after answering this endpoint for a real well with two
     wells open: the log just stops, which is what an out-of-memory kill looks
-    like from the inside. Nothing here now allocates more than one plane beyond
-    the reply itself.
+    like from the inside. Nothing here now allocates more than a few planes
+    beyond the reply itself (volume.workers).
 
     The wire layout is unchanged, so the renderer needs no change.
     """
@@ -2360,78 +2556,13 @@ def get_volume_bin(
         mv[:32] = np.array([send_c, out_z, out_h, out_w,
                             n_c, n_z, h, w], dtype="<u4").tobytes()
 
-        resize_xy = (out_h, out_w) != (h, w)
-        for c in range(send_c):
-            src = vol[c]  # (Z, Y, X) view
-            if resize_xy or out_z != n_z:
-                # Staged at the OUTPUT size, so the biggest thing alive is the
-                # answer (26 MB at max_dim=512) rather than the source.
-                stage = np.empty((out_z, out_h, out_w), dtype=np.uint16)
-                counts = np.zeros(_U16_LEVELS, dtype=np.int64)
-                for zi in range(out_z):
-                    # Nearest source plane when Z is decimated, as plate.py does
-                    # it. The old 3D zoom interpolated across Z, inventing signal
-                    # between real optical sections; it also only ever ran when
-                    # n_z > 128, which this data (n_z = 50) never hits.
-                    src_z = (zi if out_z == n_z else
-                             min(n_z - 1, int(round(zi * (n_z - 1) / max(out_z - 1, 1)))))
-                    if resize_xy:
-                        # plate._resize_plane, not bare ndzoom: order=1 alone is
-                        # point sampling, and 1.3.0 measured it erasing 26 of 31
-                        # thin 2 px structures at plate resolutions. That fix
-                        # only ever landed on the plate path; the interactive
-                        # view kept losing exactly the structures being
-                        # inspected. Same helper now, so the view, the plate
-                        # PDF and the 3D export all shrink the same way.
-                        plane = plate._resize_plane(src[src_z], out_h, out_w)
-                        np.clip(plane, 0, 65535, out=plane)
-                        stage[zi] = plane
-                    else:
-                        stage[zi] = src[src_z]
-                    counts += np.bincount(stage[zi].reshape(-1),
-                                          minlength=_U16_LEVELS)
-            else:
-                # Asked for the source size: the reader's own array is already
-                # the staging buffer, so this costs a counting pass and nothing else.
-                stage = src
-                counts = np.zeros(_U16_LEVELS, dtype=np.int64)
-                for zi in range(out_z):
-                    counts += np.bincount(stage[zi].reshape(-1),
-                                          minlength=_U16_LEVELS)
-
-            # Packed over the channel's own data range, NOT an auto-contrast
-            # percentile. The 99.9th-percentile window this used to take clips
-            # everything above it to a flat 1.0 — and a MIP displays exactly
-            # those voxels. These files record a full-scale LUT (0..4095), so 2D
-            # opens with that window while 3D showed its brightest structures at
-            # the clip level: measured on the real well, 3D rendered CH1 at 0.18x
-            # and CH3 at 0.16x of their 2D brightness. It also made brightness a
-            # function of the quality setting, because the percentile moves with
-            # the downsample. Packing the true range clips nothing, so the
-            # shader's window maths reproduces 2D exactly at any resolution.
-            #
-            # One guard: a lone hot pixel far above the distribution would
-            # stretch the packing and quantise the real signal into a few uint8
-            # steps. If the max is detached from the 99.999th percentile by more
-            # than 2x, it is treated as noise and the percentile wins — that one
-            # pixel saturates instead of everything else banding.
-            nz = np.nonzero(counts)[0]
-            dmin = int(nz[0]) if nz.size else 0
-            dmax = int(nz[-1]) if nz.size else 1
-            _, p_hi = auto_contrast_from_counts(counts, 0.001)
-            high = dmax if dmax <= 2 * max(p_hi, 1.0) else int(p_hi)
-            low = dmin
-            rng = max(float(high - low), 1.0)
-            base = head_bytes + c * ch_bytes
-            mv[32 + 8 * c:40 + 8 * c] = np.array([int(low), int(high)],
-                                                 dtype="<i4").tobytes()
-            dst = np.frombuffer(mv[base:base + ch_bytes],
-                                dtype=np.uint8).reshape(out_z, out_h, out_w)
-            for zi in range(out_z):
-                normed = (stage[zi].astype(np.float32) - low) / rng
-                np.clip(normed, 0, 1, out=normed)
-                dst[zi] = normed * 255
-            del stage, counts
+        with ThreadPoolExecutor(volume.workers(h, w)) as pool:
+            for c in range(send_c):
+                base = head_bytes + c * ch_bytes
+                packed = np.frombuffer(mv[base:base + ch_bytes],
+                                       dtype=np.uint8).reshape(out_z, out_h, out_w)
+                window = volume.pack(vol[c], packed, pool)
+                mv[32 + 8 * c:40 + 8 * c] = np.array(window, dtype="<i4").tobytes()
 
         # memoryview, not bytes(): Response.render passes it straight through,
         # where bytes() would copy the finished payload one more time.
@@ -2983,6 +3114,34 @@ def _fsync_file(path: str | Path) -> None:
         os.fsync(f.fileno())
 
 
+def _new_file_mode() -> int:
+    """Permissions a newly created file gets here."""
+    umask = os.umask(0o077)  # the only way to read it is to set it
+    os.umask(umask)
+    return 0o666 & ~umask
+
+
+_NEW_FILE_MODE = _new_file_mode()
+
+
+def _allow_normal_access(staged_paths: list[str], targets: list[str]) -> None:
+    """Give staged files the permissions any other saved file has.
+
+    Temporary files are created readable by their owner alone. Published like
+    that, an export on a shared drive cannot be opened by anyone else. Whatever
+    the file being replaced allowed on top of that stays allowed.
+    """
+    for staged, target in zip(staged_paths, targets):
+        try:
+            replaced = stat.S_IMODE(os.stat(target).st_mode)
+        except OSError:
+            replaced = 0
+        try:
+            os.chmod(staged, _NEW_FILE_MODE | replaced)
+        except OSError:
+            pass  # some drives have no permissions to set; the file itself is fine
+
+
 class _TargetChangedDuringPublish(Exception):
     def __init__(self, paths: list[str]):
         super().__init__("export targets changed before publication")
@@ -3002,6 +3161,7 @@ def _publish_staged_files(
     """Publish a validated batch and roll it back if final validation fails."""
     if len(staged_paths) != len(targets):
         raise ValueError("投影の一時ファイル数が保存先数と一致しません。")
+    _allow_normal_access(staged_paths, targets)
     # Without a fallible post-publication check, one atomic replace cannot leave
     # a partial batch and needs no potentially expensive copy of the old file.
     if len(targets) == 1 and post_publish is None:
@@ -3093,6 +3253,83 @@ def _publish_staged_files(
                     os.unlink(backup)
                 except OSError:
                     pass
+
+
+def _refuse_targets(
+    targets: list[str], overwrite: bool, expected: dict[str, str], out_dir: str,
+) -> JSONResponse | None:
+    """Why these files may not be written now, or None when they may."""
+    changed_parent = _targets_with_changed_parent(targets, expected)
+    if changed_parent:
+        return _changed_parent_response(changed_parent)
+    missing = _confirmed_targets_missing(targets, expected)
+    if overwrite and missing:
+        return _missing_target_response(missing)
+    clash = _target_write_conflicts(targets, overwrite, expected)
+    if clash:
+        return _conflict_response(clash, out_dir, revision_paths=targets)
+    return None
+
+
+def _publish_exports(
+    staged_paths: list[str], targets: list[str], overwrite: bool, expected: dict[str, str],
+    out_dir: str, out_dir_identity: str,
+    check_sources: Callable[[], None] = lambda: None,
+) -> JSONResponse | None:
+    """Give verified stages their public names, all of them or none.
+
+    Returns the refusal when a destination changed since it was checked. After a
+    publication `staged_paths` is empty: the caller has nothing left to remove.
+    """
+    locks = _locks_for_targets(targets)
+    for lock in locks:
+        lock.acquire()
+    process_locks: list[object] = []
+    try:
+        process_locks = _acquire_process_target_locks(targets)
+        _assert_output_dir_identity(out_dir, out_dir_identity)
+        _assert_targets_not_open_sources(targets)
+        refusal = _refuse_targets(targets, overwrite, expected, out_dir)
+        if refusal is not None:
+            return refusal
+        try:
+            _publish_staged_files(
+                staged_paths, targets, overwrite, expected,
+                pre_publish=lambda: (
+                    _assert_output_dir_identity(out_dir, out_dir_identity),
+                    _assert_targets_not_open_sources(targets),
+                    check_sources(),
+                ),
+            )
+        except _TargetParentChangedDuringPublish as exc:
+            return _changed_parent_response(exc.paths)
+        except _TargetChangedDuringPublish as exc:
+            return _conflict_response(exc.paths, out_dir, revision_paths=targets)
+        staged_paths.clear()
+        return None
+    finally:
+        _release_process_target_locks(process_locks)
+        for lock in reversed(locks):
+            lock.release()
+
+
+def _assert_sources_unchanged(metas: list[ImageMetadata]) -> None:
+    """Refuse to publish what was rendered from files that have changed since."""
+    for meta in metas:
+        if not (meta.source_path and meta.source_identity and meta.source_revision):
+            continue
+        try:
+            current = snapshot_source(meta.source_path)
+        except OSError as exc:
+            raise ValueError(
+                f"{meta.filename}: 保存中に元画像が見つからなくなりました。何も公開していません。"
+            ) from exc
+        if (current.identity != meta.source_identity
+                or current.revision != meta.source_revision):
+            raise ValueError(
+                f"{meta.filename}: 保存中に元画像または分割OIRが変更されました。"
+                "何も公開していません。画像を開き直してください。"
+            )
 
 
 def _projection_output_dir(req: ProjectionRequest, meta: ImageMetadata) -> str:
@@ -4014,7 +4251,7 @@ def apply_projection(req: ProjectionRequest):
                     "source_image_id": source_image_id,
                     "path": out_path,
                     "filename": os.path.basename(out_path),
-                    "metadata": new_reader.metadata.to_dict(),
+                    "metadata": _metadata_payload(new_reader.metadata),
                 })
 
         return {"results": results}
@@ -4050,8 +4287,9 @@ def _selftest_save_scalebar() -> int:
 
     saved_images, saved_active, saved_lru = images, active_id, _lru
     try:
-        for um, label in ((100, "100 µm"), (12.5, "12.5 µm"), (1000, "1 mm"),
-                          (2500, "2.5 mm"), (0.5, "500 nm")):
+        for um, label in ((100, "100 µm"), (12.5, "12.5 µm"), (1.25, "1.25 µm"),
+                          (1000, "1 mm"), (1049, "1.049 mm"), (1250, "1.25 mm"),
+                          (0.5, "500 nm"), (0.0625, "62.5 nm")):
             if _format_um(um) != label:
                 raise AssertionError(f"label for {um} µm is {_format_um(um)!r}, screen shows {label!r}")
 
@@ -5447,15 +5685,13 @@ def _assert_saved_image(path: str, expected: np.ndarray, fmt: str) -> None:
 
 def _format_um(um: float) -> str:
     """The label the viewer shows on screen (frontend formatUm), so the saved
-    bar reads exactly like the one the user looked at."""
+    bar reads exactly like the one the user looked at. Never rounded to fewer
+    digits than were typed: a figure must not state another length than it shows."""
     if not um > 0:
         return ""
     if um >= 1000:
-        mm = um / 1000
-        return f"{mm:.0f} mm" if um % 1000 == 0 else f"{mm:.1f} mm"
-    if um >= 1:
-        return f"{um:g} µm" if float(um).is_integer() else f"{um:.1f} µm"
-    return f"{um * 1000:.0f} nm"
+        return f"{um / 1000:g} mm"
+    return f"{um:g} µm" if um >= 1 else f"{um * 1000:g} nm"
 
 
 _SCALEBAR_SIZE_RANGE = (0.25, 4.0)
@@ -5475,6 +5711,19 @@ def _scalebar_font(px: int):
         except OSError:
             pass
     return ImageFont.load_default(px)
+
+
+def _scalebar_position(pos: dict | None) -> tuple[float, float] | None:
+    """Left end and baseline as fractions of the image; None is the bottom-left corner."""
+    if pos is None:
+        return None
+    try:
+        fx, fy = float(pos["fx"]), float(pos["fy"])
+    except (KeyError, TypeError, ValueError):
+        raise ValueError("スケールバーの位置が不正です。") from None
+    if not (math.isfinite(fx) and math.isfinite(fy) and 0 <= fx <= 1 and 0 <= fy <= 1):
+        raise ValueError("スケールバーの位置が不正です。")
+    return fx, fy
 
 
 def _plan_scalebar(req: ScalebarRequest, pixel_size_um: float,
@@ -5498,15 +5747,7 @@ def _plan_scalebar(req: ScalebarRequest, pixel_size_um: float,
             f"{label}: 画素サイズ（µm/px）が記録されていないため、スケールバーを入れられません。"
             "スケールバーを外すか、この画像を選択から外してください。"
         )
-    pos = None
-    if req.pos is not None:
-        try:
-            fx, fy = float(req.pos["fx"]), float(req.pos["fy"])
-        except (KeyError, TypeError, ValueError):
-            raise ValueError("スケールバーの位置が不正です。") from None
-        if not (math.isfinite(fx) and math.isfinite(fy) and 0 <= fx <= 1 and 0 <= fy <= 1):
-            raise ValueError("スケールバーの位置が不正です。")
-        pos = (fx, fy)
+    pos = _scalebar_position(req.pos)
     if out_w <= 0 or out_h <= 0:
         raise ValueError(f"{label}: 保存画像のサイズが不正です。")
     # Same convention as a Plate PDF cell: strokes and label proportional to the
@@ -5647,15 +5888,9 @@ def save_render(req: SaveRenderRequest):
             )
         _assert_targets_not_open_sources(targets)
         expected = dict(req.expected_revisions)
-        changed_parent = _targets_with_changed_parent(targets, expected)
-        if changed_parent:
-            return _changed_parent_response(changed_parent)
-        missing = _confirmed_targets_missing(targets, expected)
-        if req.overwrite and missing:
-            return _missing_target_response(missing)
-        clash = _target_write_conflicts(targets, req.overwrite, expected)
-        if clash:
-            return _conflict_response(clash, out_dir, revision_paths=targets)
+        refusal = _refuse_targets(targets, req.overwrite, expected, out_dir)
+        if refusal is not None:
+            return refusal
         for target in targets:
             expected.setdefault(os.path.abspath(target), _target_state(target))
 
@@ -5681,41 +5916,11 @@ def save_render(req: SaveRenderRequest):
             _fsync_file(staged)
             _assert_saved_image(staged, rgb, req.format)
 
-        locks = _locks_for_targets(targets)
-        for lock in locks:
-            lock.acquire()
-        process_locks: list[object] = []
-        try:
-            process_locks = _acquire_process_target_locks(targets)
-            _assert_output_dir_identity(out_dir, out_dir_identity)
-            _assert_targets_not_open_sources(targets)
-            changed_parent = _targets_with_changed_parent(targets, expected)
-            if changed_parent:
-                return _changed_parent_response(changed_parent)
-            missing = _confirmed_targets_missing(targets, expected)
-            if req.overwrite and missing:
-                return _missing_target_response(missing)
-            clash = _target_write_conflicts(targets, req.overwrite, expected)
-            if clash:
-                return _conflict_response(clash, out_dir, revision_paths=targets)
-            try:
-                _publish_staged_files(
-                    staged_paths, targets, req.overwrite, expected,
-                    pre_publish=lambda: (
-                        _assert_output_dir_identity(out_dir, out_dir_identity),
-                        _assert_targets_not_open_sources(targets),
-                    ),
-                )
-            except _TargetParentChangedDuringPublish as exc:
-                return _changed_parent_response(exc.paths)
-            except _TargetChangedDuringPublish as exc:
-                return _conflict_response(exc.paths, out_dir, revision_paths=targets)
-            staged_paths.clear()
-        finally:
-            _release_process_target_locks(process_locks)
-            for lock in reversed(locks):
-                lock.release()
-
+        refusal = _publish_exports(
+            staged_paths, targets, req.overwrite, expected, out_dir, out_dir_identity,
+        )
+        if refusal is not None:
+            return refusal
         return {"saved": targets, "output_dir": out_dir}
     except Exception as e:
         return JSONResponse(status_code=400, content={"error": str(e)})
@@ -5887,34 +6092,14 @@ def save_images(req: SaveRequest):
             _assert_output_dir_identity(out_dir, out_dir_identity)
 
         expected = dict(req.expected_revisions)
-        changed_parent = _targets_with_changed_parent(planned, expected)
-        if changed_parent:
-            return _changed_parent_response(changed_parent)
-        missing = _confirmed_targets_missing(planned, expected)
-        if req.overwrite and missing:
-            return _missing_target_response(missing)
-        clash = _target_write_conflicts(planned, req.overwrite, expected)
-        if clash:
-            return _conflict_response(clash, out_dir, revision_paths=planned)
+        refusal = _refuse_targets(planned, req.overwrite, expected, out_dir)
+        if refusal is not None:
+            return refusal
         for target in planned:
             expected.setdefault(os.path.abspath(target), _target_state(target))
 
         def assert_sources_unchanged() -> None:
-            for _img_id, _reader, meta, *_rest in pending:
-                if not (meta.source_path and meta.source_identity and meta.source_revision):
-                    continue
-                try:
-                    current = snapshot_source(meta.source_path)
-                except OSError as exc:
-                    raise ValueError(
-                        f"{meta.filename}: 保存中に元画像が見つからなくなりました。何も公開していません。"
-                    ) from exc
-                if (current.identity != meta.source_identity
-                        or current.revision != meta.source_revision):
-                    raise ValueError(
-                        f"{meta.filename}: 保存中に元画像または分割OIRが変更されました。"
-                        "何も公開していません。画像を開き直してください。"
-                    )
+            _assert_sources_unchanged([meta for _img_id, _reader, meta, *_rest in pending])
 
         total_units = len(planned) + 1
         completed_units = 0
@@ -6015,40 +6200,12 @@ def save_images(req: SaveRequest):
             "publishing", completed_units, total_units,
             "検証済み画像をまとめて公開中…",
         )
-        locks = _locks_for_targets(targets)
-        for lock in locks:
-            lock.acquire()
-        process_locks: list[object] = []
-        try:
-            process_locks = _acquire_process_target_locks(targets)
-            _assert_targets_not_open_sources(targets)
-            changed_parent = _targets_with_changed_parent(targets, expected)
-            if changed_parent:
-                return _changed_parent_response(changed_parent)
-            missing = _confirmed_targets_missing(targets, expected)
-            if req.overwrite and missing:
-                return _missing_target_response(missing)
-            clash = _target_write_conflicts(targets, req.overwrite, expected)
-            if clash:
-                return _conflict_response(clash, out_dir, revision_paths=targets)
-            try:
-                _publish_staged_files(
-                    staged_paths, targets, req.overwrite, expected,
-                    pre_publish=lambda: (
-                        _assert_output_dir_identity(out_dir, out_dir_identity),
-                        _assert_targets_not_open_sources(targets),
-                        assert_sources_unchanged(),
-                    ),
-                )
-            except _TargetParentChangedDuringPublish as e:
-                return _changed_parent_response(e.paths)
-            except _TargetChangedDuringPublish as e:
-                return _conflict_response(e.paths, out_dir, revision_paths=targets)
-            staged_paths.clear()
-        finally:
-            _release_process_target_locks(process_locks)
-            for lock in reversed(locks):
-                lock.release()
+        refusal = _publish_exports(
+            staged_paths, targets, req.overwrite, expected, out_dir, out_dir_identity,
+            assert_sources_unchanged,
+        )
+        if refusal is not None:
+            return refusal
 
         return {
             "saved": targets,
@@ -6064,6 +6221,526 @@ def save_images(req: SaveRequest):
                     os.unlink(staged)
                 except OSError:
                     pass
+
+
+# ---- Figure panels ---------------------------------------------------------
+
+
+class FigureCell(BaseModel):
+    """One picture of the grid: a single channel, or several merged."""
+    image_id: str
+    #: Color and range are required here: a figure never guesses a contrast.
+    channels: list[ChannelSetting]
+    label: str = ""
+    scalebar: bool = False
+
+
+class FigureLegend(BaseModel):
+    label: str
+    color: list[int]
+
+
+class FigureScalebar(BaseModel):
+    um: float
+    color: list[int] = [255, 255, 255]
+    #: Print the length above the bar, or leave it to the figure legend.
+    text: bool = True
+    pos: dict | None = None
+
+
+class FigureRequest(BaseModel):
+    """A labelled grid of the open images, filled row by row."""
+    cells: list[FigureCell] = Field(min_length=1, max_length=600)
+    columns: int = Field(ge=1, le=60)
+    column_labels: list[str] = []
+    row_labels: list[str] = []
+    legend: list[FigureLegend] = []
+    mip: bool = True
+    z: int = 0
+    t: int = 0
+    width_mm: float = Field(180, ge=20, le=1000)
+    font_pt: float = Field(8, ge=4, le=40)
+    gap_mm: float = Field(1, ge=0, le=20)
+    scalebar: FigureScalebar | None = None
+    #: Longest side of each picture; None keeps every pixel of the image.
+    max_px: Literal[512, 1024] | None = None
+    format: Literal["pdf", "tiff", "png"] = "pdf"
+    #: What the record of the figure calls the channels and the images.
+    channel_labels: list[str] = []
+    image_labels: dict[str, str] = {}
+
+
+class FigurePreviewRequest(FigureRequest):
+    preview_width: int = Field(1200, ge=100, le=2400)
+
+
+class FigureSaveRequest(FigureRequest):
+    output_dir: str
+    basename: str
+    #: Note the source files, planes and ranges on a second PDF page, or in the
+    #: description field of a TIFF or PNG.
+    record: bool = True
+    overwrite: bool = False
+    expected_revisions: dict[str, str] = {}
+
+
+#: Beyond this a figure is slow to open anywhere, and writing and checking it
+#: takes several gigabytes of memory.
+_FIGURE_MAX_PIXELS = 120_000_000
+
+
+@dataclass(frozen=True)
+class _FigurePlan:
+    """A figure that is known to fit, before any pixel is read."""
+    readers: dict[str, ImageReader]
+    metas: dict[str, ImageMetadata]
+    #: The object each reader held: another one there later means it was turned.
+    orientations: dict[str, dict]
+    cells: list[figure.Cell]
+    page: figure.Page
+    scale: float               # pixels per point of a TIFF or PNG
+    #: Why it cannot be saved like this; "" when it can.
+    problem: str
+
+
+def _rgb(values: list[int] | None) -> figure.Color:
+    if (not isinstance(values, list) or len(values) != 3
+            or any(type(v) is not int or not 0 <= v <= 255 for v in values)):
+        raise ValueError("図に使う色の指定が不正です。")
+    return tuple(values)
+
+
+def _plan_figure(req: FigureRequest) -> _FigurePlan:
+    ids = list(dict.fromkeys(cell.image_id for cell in req.cells))
+    with _state_lock:
+        readers = {image_id: images[image_id] for image_id in ids if image_id in images}
+    if len(readers) != len(ids):
+        raise ValueError("図に使う画像の一部が閉じられています。図の画面を開き直してください。")
+    metas: dict[str, ImageMetadata] = {}
+    orientations: dict[str, dict] = {}
+    for image_id, reader in readers.items():
+        if not reader._metadata_authoritative:
+            _ensure_reader_ready_reserved(reader, image_id, metadata_only=True)
+        # Under its lock: while a file is being read again, the width and height
+        # of a turned image are for a moment those of the file.
+        with reader._pixels_lock:
+            metas[image_id], orientations[image_id] = replace(reader.metadata), reader.orientation
+
+    bar = req.scalebar
+    if bar is not None and not (math.isfinite(bar.um) and bar.um > 0):
+        raise ValueError("スケールバーの長さは 0 より大きい値（µm）にしてください。")
+    cells = []
+    for cell in req.cells:
+        meta = metas[cell.image_id]
+        if not cell.channels:
+            raise ValueError(f"{meta.filename}: 表示するチャンネルがありません。")
+        for s in cell.channels:
+            _rgb(s.color)
+            if not 0 <= s.channel < meta.num_channels:
+                raise ValueError(f"{meta.filename}: チャンネル {s.channel + 1} がありません。")
+            if (s.min is None or s.max is None or not math.isfinite(s.min)
+                    or not math.isfinite(s.max) or s.min >= s.max):
+                raise ValueError(f"{meta.filename}: Min / Max の指定が不正です。")
+        width, height = int(meta.width), int(meta.height)
+        if req.max_px is not None:
+            width, height = overview.fitted_size(width, height, req.max_px)
+        bar_px = 0.0
+        if bar is not None and cell.scalebar:
+            if not (math.isfinite(meta.pixel_size_x) and meta.pixel_size_x > 0):
+                raise ValueError(
+                    f"{meta.filename}: 画素サイズ（µm/px）が記録されていないため、スケールバーを入れられません。")
+            bar_px = bar.um / meta.pixel_size_x * width / meta.width
+        cells.append(figure.Cell(
+            meta.filename, width, height, label=figure.clean(cell.label), bar_px=bar_px))
+
+    style = figure.Style(
+        width=req.width_mm * figure.PT_PER_MM, font=req.font_pt, gap=req.gap_mm * figure.PT_PER_MM,
+        bar_text=figure.clean(_format_um(bar.um)) if bar is not None and bar.text else "",
+        bar_color=_rgb(bar.color) if bar is not None else figure.WHITE,
+        bar_pos=_scalebar_position(bar.pos) if bar is not None else None,
+    )
+    page = figure.lay_out(
+        cells, req.columns, style,
+        [figure.clean(label) for label in req.column_labels],
+        [figure.clean(label) for label in req.row_labels],
+        [(_rgb(item.color), figure.clean(item.label)) for item in req.legend],
+    )
+    scale = figure.native_scale(page, cells)
+    width, height = figure.pixel_size(page, scale)
+    pixels = max(sum(cell.width * cell.height for cell in cells),
+                 0 if req.format == "pdf" else width * height)
+    problem = "" if pixels <= _FIGURE_MAX_PIXELS else (
+        f"図が大きすぎます（{pixels / 1e6:.0f} 百万画素、上限 {_FIGURE_MAX_PIXELS / 1e6:.0f}）。"
+        "「1枚の画素数」を小さくするか、画像を減らしてください。")
+    return _FigurePlan(readers, metas, orientations, cells, page, scale, problem)
+
+
+def _render_figure_cells(
+    req: FigureRequest, plan: _FigurePlan, sizes: dict[int, tuple[int, int]],
+    on_image: Callable[[int], None] = lambda done: None,
+) -> dict[int, np.ndarray]:
+    """The cells named in `sizes`, each averaged down to its width and height there.
+
+    Min and Max are applied to every pixel, and only the result is averaged. The
+    other way round the noise would be gone before Min cuts into it, and a dim
+    background would turn black in the reduced picture alone.
+    """
+    pictures: dict[int, np.ndarray] = {}
+    for done, (image_id, reader) in enumerate(plan.readers.items(), 1):
+        members = [i for i in sizes if req.cells[i].image_id == image_id]
+        if members:
+            # One image at a time, so that only one needs its pixels.
+            with _reader_ready_reservation(reader, image_id):
+                spec = _plane_spec(reader.metadata, z=req.z, t=req.t, mip=req.mip)
+                planes = {channel: overview.full_plane(reader, spec, channel) for channel
+                          in {s.channel for i in members for s in req.cells[i].channels}}
+                if reader.orientation is not plan.orientations[image_id]:
+                    raise ValueError("図の作成中に画像の向きが変わりました。もう一度やり直してください。")
+        for i in members:
+            layers = req.cells[i].channels
+            if len(layers) == 1:
+                only = layers[0]
+                picture = _render_single(
+                    planes[only.channel], only.color, only.min, only.max, False)
+            else:
+                picture = _render_merge(
+                    [planes[s.channel] for s in layers], [s.color for s in layers],
+                    [s.min for s in layers], [s.max for s in layers], False)
+            pictures[i] = figure.reduced(picture, sizes[i])
+        on_image(done)
+    return pictures
+
+
+#: Pictures of the figure being arranged, so that a changed label or size draws
+#: the page again and none of them.
+_figure_previews = overview.ResponseCache(128 * 1024 * 1024)
+#: A larger preview takes seconds to send and to show.
+_PREVIEW_MAX_PIXELS = 12_000_000
+
+
+def _preview_figure_cells(req: FigureRequest, plan: _FigurePlan, scale: float) -> list[np.ndarray]:
+    """Every picture of the grid, at about the size it has on a page of `scale`."""
+    sizes: dict[int, tuple[int, int]] = {}
+    keys: dict[int, tuple] = {}
+    for item in plan.page.items:
+        if not isinstance(item, figure.Picture):
+            continue
+        cell, image_id = req.cells[item.index], req.cells[item.index].image_id
+        meta = plan.metas[image_id]
+        # In powers of two: a slightly larger font must not mean another size.
+        side = 2 ** max(6, math.ceil(math.log2(max(item.w, item.h) * scale)))
+        size = overview.fitted_size(
+            plan.cells[item.index].width, plan.cells[item.index].height, side)
+        sizes[item.index] = size
+        keys[item.index] = (
+            image_id, meta.source_identity, meta.source_revision,
+            tuple(sorted(plan.orientations[image_id].items())),
+            _plane_spec(meta, z=req.z, t=req.t, mip=req.mip),
+            tuple((s.channel, *s.color, s.min, s.max) for s in cell.channels), size)
+    known = {i: _figure_previews.get(key) for i, key in keys.items()}
+    drawn = _render_figure_cells(req, plan, {i: sizes[i] for i in sizes if known[i] is None})
+    for i, picture in drawn.items():
+        known[i] = picture.tobytes()
+        _figure_previews.put(keys[i], known[i])
+    return [np.frombuffer(known[i], np.uint8).reshape(sizes[i][1], sizes[i][0], 3)
+            for i in range(len(req.cells))]
+
+
+def _figure_record(req: FigureRequest, plan: _FigurePlan) -> list[str]:
+    """How the figure was made, in the words of a methods section."""
+    def ranges(image_id: str) -> str:
+        meta = plan.metas[image_id]
+        used = {}
+        for cell in req.cells:
+            if cell.image_id == image_id:
+                for s in cell.channels:
+                    used.setdefault((s.channel, s.min, s.max), None)
+        parts = []
+        for channel, low, high in sorted(used):
+            name = (meta.channel_names[channel] if channel < len(meta.channel_names)
+                    else f"Ch{channel}")
+            label = req.channel_labels[channel] if channel < len(req.channel_labels) else ""
+            parts.append(f"{name}{f' ({label})' if label and label != name else ''} {low:g}–{high:g}")
+        return ", ".join(parts)
+
+    shown = {image_id: ranges(image_id) for image_id in plan.metas}
+    common = len(set(shown.values())) == 1
+    lines = ["Plane: " + ("maximum intensity projection" if req.mip else "single Z section")]
+    if req.scalebar is not None and any(cell.scalebar for cell in req.cells):
+        lines.append(f"Scale bar: {_format_um(req.scalebar.um)}")
+    if req.max_px is not None:
+        lines.append(f"Pictures averaged down to at most {req.max_px} pixels a side")
+    if common:
+        lines.append(f"Display range, all images: {next(iter(shown.values()))}")
+    for number, (image_id, meta) in enumerate(plan.metas.items(), 1):
+        spec = _plane_spec(meta, z=req.z, t=req.t, mip=req.mip)
+        z = (f"{spec.z_from + 1}–{spec.z_to + 1}" if spec.z_to > spec.z_from
+             else str(spec.z_from + 1))
+        label = req.image_labels.get(image_id, "")
+        lines.append(
+            f"{number}. {label + ': ' if label else ''}{meta.filename}, Z {z} of {meta.num_z}, "
+            + (f"T {spec.t + 1} of {meta.num_t}, " if meta.num_t > 1 else "")
+            + f"{meta.width} × {meta.height} px"
+            + (f", {meta.pixel_size_x:.4g} µm/px" if meta.pixel_size_x > 0 else "")
+            + ("" if common else f". Display range: {shown[image_id]}"))
+    return [figure.clean(line) for line in lines]
+
+
+@app.post("/api/figure/preview")
+def preview_figure(req: FigurePreviewRequest):
+    """The figure as it will be saved, at screen size, with what is wrong with it."""
+    try:
+        plan = _plan_figure(req)
+        scale = min(plan.scale, req.preview_width / plan.page.width,
+                    math.sqrt(_PREVIEW_MAX_PIXELS / (plan.page.width * plan.page.height)))
+        pixels = figure.paint(plan.page, _preview_figure_cells(req, plan, scale), scale)
+        from PIL import Image as PILImage
+        png = io.BytesIO()
+        PILImage.fromarray(pixels).save(png, "PNG", compress_level=1)
+        width, height = figure.pixel_size(plan.page, plan.scale)
+        return {
+            "png_b64": base64.b64encode(png.getvalue()).decode("ascii"),
+            "width_mm": plan.page.width / figure.PT_PER_MM,
+            "height_mm": plan.page.height / figure.PT_PER_MM,
+            "width_px": width, "height_px": height, "dpi": plan.scale * 72,
+            "problem": plan.problem,
+        }
+    except Exception as e:
+        return JSONResponse(status_code=400, content={"error": _describe(e)})
+
+
+@app.post("/api/figure/jobs")
+def start_figure_job(req: FigureSaveRequest):
+    return {"job_id": _start_export_job("figure", lambda: save_figure(req))}
+
+
+def save_figure(req: FigureSaveRequest):
+    """Render, stage, reopen and publish one figure file."""
+    staged_paths: list[str] = []
+    try:
+        ext = {"pdf": ".pdf", "tiff": ".tif", "png": ".png"}[req.format]
+        out_dir, out_dir_identity = _existing_output_dir(req.output_dir)
+        target = os.path.join(out_dir, _validated_export_stem(req.basename) + ext)
+        _assert_targets_not_open_sources([target])
+        expected = dict(req.expected_revisions)
+        refusal = _refuse_targets([target], req.overwrite, expected, out_dir)
+        if refusal is not None:
+            return refusal
+        expected.setdefault(os.path.abspath(target), _target_state(target))
+
+        plan = _plan_figure(req)
+        if plan.problem:
+            raise ValueError(plan.problem)
+        count = len(plan.readers)
+        steps = count + 2
+        _export_progress("rendering", 0, steps, f"画像を描いています（0/{count}枚）…")
+        drawn = _render_figure_cells(
+            req, plan, {i: (cell.width, cell.height) for i, cell in enumerate(plan.cells)},
+            lambda done: _export_progress(
+                "rendering", done, steps, f"画像を描いています（{done}/{count}枚）…"))
+        pictures = [drawn[i] for i in range(len(plan.cells))]
+        record = _figure_record(req, plan) if req.record else []
+
+        _assert_output_dir_identity(out_dir, out_dir_identity)
+        with tempfile.NamedTemporaryFile(
+            dir=out_dir, prefix=".oirimg-", suffix=ext, delete=False,
+        ) as handle:
+            staged = handle.name
+        staged_paths.append(staged)
+        if req.format == "pdf":
+            pages = [plan.page]
+            if record:
+                pages.append(figure.text_page(record, max(plan.page.width, 400), 7))
+            figure.write_pdf(staged, pages, pictures, req.basename)
+            _fsync_file(staged)
+            figure.check_pdf(staged, pictures)
+        else:
+            pixels = figure.paint(plan.page, pictures, plan.scale)
+            figure.save_pixels(staged, pixels, plan.scale, "\n".join(record))
+            _fsync_file(staged)
+            _assert_saved_image(staged, pixels, req.format)
+        _export_progress("verifying", count + 1, steps, "保存結果を確認済み")
+
+        metas = list(plan.metas.values())
+        _assert_sources_unchanged(metas)
+        refusal = _publish_exports(
+            staged_paths, [target], req.overwrite, expected, out_dir, out_dir_identity,
+            lambda: _assert_sources_unchanged(metas),
+        )
+        if refusal is not None:
+            return refusal
+        return {"saved": [target], "output_dir": out_dir}
+    except Exception as e:
+        return JSONResponse(status_code=400, content={"error": _describe(e)})
+    finally:
+        for staged in staged_paths:
+            try:
+                os.unlink(staged)
+            except OSError:
+                pass
+
+
+def _selftest_figure_api() -> int:
+    """A saved figure holds the images' own pixels in their own places, or nothing is saved."""
+    global images, active_id, _lru, _figure_previews, _PREVIEW_MAX_PIXELS
+    saved = images, active_id, _lru, _figure_previews, _PREVIEW_MAX_PIXELS
+    try:
+        readers = {image_id: _selftest_reader(image_id) for image_id in ("a", "b")}
+        images, active_id, _lru = readers, "a", ["a", "b"]
+        _figure_previews = overview.ResponseCache(64 * 1024 * 1024)
+        readers["b"].data = readers["b"].data[:, :, ::-1]
+        for reader in readers.values():
+            reader.metadata.pixel_size_y = 0.8    # the width of a pixel sets the bar
+        meta = readers["a"].metadata
+        layers = [ChannelSetting(channel=0, color=[255, 0, 0], min=100, max=3000),
+                  ChannelSetting(channel=1, color=[0, 255, 0], min=900, max=2500)]
+        cells = [FigureCell(image_id=image_id, channels=chosen, scalebar=chosen is layers)
+                 for image_id in ("a", "b") for chosen in ([layers[0]], [layers[1]], layers)]
+        base = dict(cells=cells, columns=3, column_labels=["DAPI", "CD31", "Merge"],
+                    row_labels=["1", "2"], scalebar=FigureScalebar(um=20), mip=False, z=2)
+
+        def drawn(cell: FigureCell) -> np.ndarray:
+            planes = [readers[cell.image_id].data[0, s.channel, 2] for s in cell.channels]
+            looks = [(s.color, s.min, s.max) for s in cell.channels]
+            return (_render_single(planes[0], *looks[0], False) if len(planes) == 1
+                    else _render_merge(planes, *map(list, zip(*looks)), False))
+        expected = [drawn(cell) for cell in cells]
+
+        plan = _plan_figure(FigureRequest(**base))
+        placed = [item for item in plan.page.items if isinstance(item, figure.Picture)]
+        words = {item.text: item for item in plan.page.items if isinstance(item, figure.Words)}
+        for label, item in zip(base["column_labels"], placed):
+            if abs(words[label].x - (item.x + item.w / 2)) > 1e-6:
+                raise AssertionError(f"the label {label} is not above its column")
+        bar_label = figure.clean("20 µm")
+        if bar_label not in words:
+            raise AssertionError(f"the scale bar is labelled {sorted(words)}")
+
+        # A picture reduced to a quarter shows a bar of a quarter of the pixels.
+        large = _selftest_reader("large")
+        large.metadata.width, large.metadata.height = 2048, 1024
+        images["large"] = large
+        reduced = _plan_figure(FigureRequest(
+            cells=[FigureCell(image_id="large", channels=layers, scalebar=True)], columns=1,
+            scalebar=FigureScalebar(um=100), max_px=512)).cells[0]
+        del images["large"]
+        if (reduced.width, reduced.height, reduced.bar_px) != (512, 256, 50):
+            raise AssertionError(f"the scale bar of a reduced picture is wrong: {reduced}")
+
+        # Smaller pictures, in the preview and in the file, are the full ones averaged.
+        small = _preview_figure_cells(FigureRequest(**base), plan, 0.5)
+        if any(not np.array_equal(picture, figure.reduced(full, picture.shape[1::-1]))
+               for picture, full in zip(small, expected)) or small[0].shape != (98, 128, 3):
+            raise AssertionError("a preview is not what the saved figure would show")
+        pixels = [reader.data for reader in readers.values()]
+        for reader in readers.values():
+            reader.data = None
+        preview = preview_figure(FigurePreviewRequest(
+            **{**base, "column_labels": ["x", "y", "z"]}, preview_width=255))
+        for reader, data in zip(readers.values(), pixels):
+            reader.data = data
+        if not isinstance(preview, dict) or preview["problem"] or abs(preview["width_mm"] - 180) > 0.01:
+            raise AssertionError(f"another label needed the pixels again: {preview}")
+        brighter = FigureRequest(**{**base, "cells": [
+            cells[0].model_copy(update={"channels": [layers[0].model_copy(update={"max": 900})]}),
+            *cells[1:]]})
+        if not np.array_equal(_preview_figure_cells(brighter, plan, 0.5)[0],
+                              figure.reduced(drawn(brighter.cells[0]), (128, 98))):
+            raise AssertionError("the preview ignores a changed range")
+        readers["a"].set_orientation({"rotation": 180})
+        turned = _preview_figure_cells(FigureRequest(**base), _plan_figure(FigureRequest(**base)), 0.5)
+        if not np.array_equal(turned[0], figure.reduced(expected[0][::-1, ::-1], (128, 98))):
+            raise AssertionError("the preview shows an image as it was before it was turned")
+        # While its file is read again, a turned image has the sides of the file.
+        readers["a"].set_orientation({"rotation": 90})
+        plans: list[_FigurePlan] = []
+        planning = threading.Thread(target=lambda: plans.append(_plan_figure(FigureRequest(**base))))
+        with readers["a"]._pixels_lock:
+            readers["a"]._swap_metadata_axes()
+            planning.start()
+            planning.join(0.05)
+            readers["a"]._swap_metadata_axes()
+        planning.join()
+        if (plans[0].cells[0].width, plans[0].cells[0].height) != (200, 260):
+            raise AssertionError(f"a turned image was laid out as {plans[0].cells[0]}")
+        readers["a"].set_orientation(IDENTITY_ORIENTATION)
+        _PREVIEW_MAX_PIXELS = 10_000
+        from PIL import Image as PILImage
+        tiny = PILImage.open(io.BytesIO(base64.b64decode(
+            preview_figure(FigurePreviewRequest(**base))["png_b64"])))
+        if tiny.width * tiny.height > 10_300:
+            raise AssertionError(f"a preview has no limit: {tiny.size}")
+
+        with tempfile.TemporaryDirectory() as folder:
+            def save(**kw):
+                result = save_figure(FigureSaveRequest(
+                    **{**base, "output_dir": folder, "basename": "fig", "format": "tiff", **kw}))
+                return _response_body(result)
+
+            status, body = save()
+            path = os.path.join(folder, "fig.tif")
+            if status != 200 or body["saved"] != [os.path.abspath(path)]:
+                raise AssertionError(f"the figure was not saved: {body}")
+            if os.name == "posix" and os.stat(path).st_mode & 0o777 != _NEW_FILE_MODE:
+                raise AssertionError("a saved file is private to its owner")
+            import tifffile
+            with tifffile.TiffFile(path) as tif:
+                page, note = tif.asarray(), tif.pages[0].tags["ImageDescription"].value
+            for item, full in zip(placed, expected):
+                x, y = round(item.x * plan.scale), round(item.y * plan.scale)
+                shown = page[y:y + meta.height, x:x + meta.width]
+                merged = item.index % 3 == 2
+                rows = meta.height // 2 if merged else meta.height    # the bar is below
+                if not np.array_equal(shown[:rows], full[:rows]):
+                    raise AssertionError(f"panel {item.index} is not the plane, channel and range asked for")
+                if merged and figure.longest_run(shown, figure.WHITE) != 40:
+                    raise AssertionError("the saved scale bar does not measure 20 µm")
+            if any(fact not in note for fact in (meta.filename, "100–3000", bar_label)):
+                raise AssertionError("the record does not name the file, its range and the bar")
+
+            if os.name == "posix":
+                os.chmod(path, 0o664)
+            status, body = save()
+            if status != 409 or not body.get("conflict"):
+                raise AssertionError("an existing figure was replaced without asking")
+            if save(overwrite=True, expected_revisions=body["revisions"], record=False)[0] != 200:
+                raise AssertionError("an approved replacement was refused")
+            if os.name == "posix" and os.stat(path).st_mode & 0o777 != _NEW_FILE_MODE | 0o664:
+                raise AssertionError("a replaced file lost the access it allowed")
+
+            if save(basename="pdf", format="pdf")[0] != 200:
+                raise AssertionError("the PDF was not saved")
+            written, boxes, _ = figure.drawn_in_pdf(os.path.join(folder, "pdf.pdf"))
+            if ([data for _, data in written] != [full.tobytes() for full in expected]
+                    or not np.allclose([place[0] for place, _ in written], [p.x for p in placed], atol=1e-3)
+                    or abs(boxes[-1][2] / placed[-1].w * meta.width - 40) > 1e-3):
+                raise AssertionError("the PDF differs from the figure asked for")
+
+            half = [cells[0].model_copy(update={"channels": [
+                ChannelSetting(channel=0, color=[255, 0, 0], min=None, max=3000)]})]
+            refused = {
+                "a guessed contrast": dict(cells=half, columns=1, column_labels=[], row_labels=[]),
+                "a closed image": dict(cells=[FigureCell(image_id="gone", channels=layers)],
+                                       columns=1, column_labels=[], row_labels=[]),
+                "a bar that cannot fit": dict(scalebar=FigureScalebar(um=1e6)),
+                "a missing folder": dict(output_dir=os.path.join(folder, "none")),
+            }
+            for what, change in refused.items():
+                if save(basename="bad", **change)[0] != 400:
+                    raise AssertionError(f"{what} was accepted")
+            _turn_while_read(readers["b"])
+            if save(basename="bad")[0] != 400:
+                raise AssertionError("a figure mixes two orientations")
+            if sorted(os.listdir(folder)) != ["fig.tif", "pdf.pdf"]:
+                raise AssertionError(f"a refused figure left files: {os.listdir(folder)}")
+    except Exception as e:
+        print(f"selftest FAILED: figure API -> {type(e).__name__}: {e}", flush=True)
+        return 33
+    finally:
+        images, active_id, _lru, _figure_previews, _PREVIEW_MAX_PIXELS = saved
+    print("selftest: figure API OK (panels, places and bar measured in the files; previews alike; "
+          "refusals leave nothing)", flush=True)
+    return 0
 
 
 def _pick_port(preferred: int) -> int:

@@ -11,6 +11,7 @@ numpy==1.26.4
 scipy==1.13.1              # ndimage.zoom, for the 3D volume downsample
 Pillow==10.4.0
 tifffile==2026.3.3         # TIFF + OME-TIFF read/write
+reportlab==5.0.0           # figure PDFs: embedded fonts, separate pictures
 
 # Bio-Formats bridge for .oir/.oib/.oif/.nd2/.lif/.czi.
 # jpype starts the JVM, scyjava wraps it, and cjdk fetches a JRE when one is not

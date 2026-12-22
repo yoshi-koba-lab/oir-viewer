@@ -2,6 +2,17 @@
 //
 // Format: vX.Y.Z
 // Update history (latest first):
+//   1.6.0 — 2026-12-22 — 一覧 shows all open images side by side with one common
+//     Min/Max, and 図にする arranges chosen images as a labelled figure with
+//     scale bars (PDF, TIFF or PNG). Dropped files and folders open in place
+//     instead of being copied; Help can move the old copies to the trash. 3D
+//     draws faster, and a narrowed Z range no longer mixes in the planes next to
+//     it. Transmitted light starts hidden, and Save As starts with the channels
+//     on screen. Keys switch images, Z, channels, MIP and 一覧. Complete files
+//     are no longer reported as partial, Compare shows each image with the
+//     Min/Max of its tab or all with the first one's, a moved scale bar stays on
+//     the image in 3D saves, scale bar labels give the exact length, and the app
+//     offers to restart if its image reader stops.
 //   1.5.21 — 2026-11-04 — Save As can burn a scale bar into TIFF/PNG/JPEG
 //     output (on by default), with the length and the stroke/label size
 //     editable in the dialog; a bar that would not fit is refused before
@@ -99,4 +110,4 @@
 //     and TIFF/PNG/JPEG plus OME-TIFF export.
 //   0.x — pre-release development (unversioned)
 
-export const VERSION = '1.5.21';
+export const VERSION = '1.6.0';

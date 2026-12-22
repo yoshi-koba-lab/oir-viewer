@@ -11,6 +11,7 @@ import numpy as np
 from pathlib import Path
 from dataclasses import dataclass, field
 
+from oir_container import acquired_z_length, channel_detectors
 from source_state import snapshot_source
 
 # Display orientation, applied to every plane this reader hands out.
@@ -19,7 +20,7 @@ from source_state import snapshot_source
 # before the rotation. The identity leaves the stored pixel order untouched,
 # which for .oir files is the order the MATL plate map uses (row A up, column
 # 1 left) — verified by locating stage-indexed tiles inside a stitched well.
-# Olympus's own viewer presents the same data through a display transform,
+# The acquisition software may present the same data through a display transform,
 # so this exists to let a figure match that presentation on request.
 ORIENTATION_ROTATIONS = (0, 90, 180, 270)
 IDENTITY_ORIENTATION: dict = {"rotation": 0, "flipH": False, "flipV": False}
@@ -480,10 +481,16 @@ class ImageReader:
             self._swap_metadata_axes()
 
     def set_orientation(self, orientation: object) -> dict:
-        """Change the display orientation; metadata width/height follow."""
+        """Change the display orientation; metadata width/height follow.
+
+        `orientation` is replaced and never altered in place. Whoever reads
+        several planes can compare the object before and after: comparing the
+        values would miss an image that was turned and turned back in between.
+        """
         clean = validate_orientation(orientation)
         with self._pixels_lock:
-            self.orientation = clean
+            if clean != self.orientation:
+                self.orientation = clean
             self.metadata.orientation = dict(clean)
             if orientation_swaps_axes(clean) != self._metadata_swapped:
                 self._swap_metadata_axes()
@@ -774,7 +781,7 @@ class ImageReader:
                 channel_names = [f"Ch{i}" for i in range(n_c)]
 
             # Detect channel types (fluorescence vs transmitted/DIC)
-            channel_types = _detect_channel_types(meta, n_c, channel_names)
+            channel_types = _detect_channel_types(meta, n_c, channel_names, path)
 
             # Read channel colors from OME metadata
             channel_colors = _read_channel_colors(meta, n_c)
@@ -1000,8 +1007,14 @@ def _detect_channel_types_by_name(channel_names: list[str]) -> list[str]:
     return ["transmitted" if _is_transmitted_name(n) else "fluorescence" for n in channel_names]
 
 
-def _detect_channel_types(meta, n_c: int, channel_names: list[str]) -> list[str]:
-    """Detect channel types using OME metadata and name heuristics."""
+def _detect_channel_types(meta, n_c: int, channel_names: list[str],
+                          path: str | os.PathLike) -> list[str]:
+    """Detect channel types from OME metadata, the file's detectors and names."""
+    try:
+        detectors = channel_detectors(path)
+    except OSError:
+        # A label only; if the file really is unreadable, reading pixels says so.
+        detectors = {}
     types: list[str] = []
     for c in range(n_c):
         ch_type = "fluorescence"
@@ -1022,21 +1035,27 @@ def _detect_channel_types(meta, n_c: int, channel_names: list[str]) -> list[str]
                     ch_type = "transmitted"
         except Exception:
             pass
-        # Fall back to name heuristics
-        if ch_type == "fluorescence" and c < len(channel_names):
-            if _is_transmitted_name(channel_names[c]):
-                ch_type = "transmitted"
+        name = channel_names[c] if c < len(channel_names) else ""
+        # "TD" is the transmitted-light detector; the channel itself is just CH5.
+        if detectors.get(name, "").upper().startswith("TD") or _is_transmitted_name(name):
+            ch_type = "transmitted"
         types.append(ch_type)
     return types
 
 
-def declared_z_length(reader_j) -> int:
+def declared_z_length(reader_j, path: str | os.PathLike | None = None) -> int:
     """The Z length the vendor metadata says was acquired, or 0 if it does not say.
 
-    The format records each acquisition axis in the series metadata as an
-    `axis axis #N` / `axis maxSize #N` pair, and a copy that is missing its
-    continuation chunks keeps those values intact — which is exactly what makes
-    them worth comparing against the Z the reader can actually expose.
+    A copy that is missing its continuation chunks keeps the acquired length
+    intact, which is exactly what makes it worth comparing against the Z the
+    reader can actually expose.
+
+    With `path`, the file's own XML answers first (oir_container): the metadata
+    holds an unused parameter set beside the one in use, and only the XML says
+    which is which. The flattened table below lists both as `axis axis #N` /
+    `axis maxSize #N`, so taking its largest value reported complete 5- and
+    10-plane stacks as "13 planes, some missing". The table remains the answer
+    for a file whose container cannot be read — that errs toward warning.
 
     Shared with the plate export path (plate.py), so both decide "this file is
     only part of itself" by the same measure. Returns 0 when the metadata does
@@ -1046,6 +1065,10 @@ def declared_z_length(reader_j) -> int:
     looks finished. The viewer's warning path has its own catch and stays a
     best-effort banner.
     """
+    if path is not None and str(path).lower().endswith(".oir"):
+        acquired = acquired_z_length(path)
+        if acquired is not None:
+            return acquired
     table = reader_j.getSeriesMetadata()
     if table is None:
         return 0
@@ -1076,7 +1099,7 @@ def _detect_incomplete_oir(reader_j, path: str) -> str:
     so comparing it against what the reader actually exposes catches the case.
     """
     try:
-        declared_z = declared_z_length(reader_j)
+        declared_z = declared_z_length(reader_j, path)
         actual_z = int(reader_j.getSizeZ())
         if declared_z <= actual_z:
             return ""

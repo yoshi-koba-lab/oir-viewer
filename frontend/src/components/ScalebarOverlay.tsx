@@ -123,6 +123,7 @@ export function ScalebarOverlay({
           onPointerMove={onPointerMove}
           onPointerUp={endDrag}
           onPointerCancel={endDrag}
+          onClick={(e) => e.stopPropagation()}
           onDoubleClick={(e) => {
             e.stopPropagation();
             setPos(null); // back to the image's bottom-left corner

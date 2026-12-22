@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { chooseFolder, scanPlate } from '../utils/api';
 import { openPathBatch, showDefaultViewForActiveImage } from '../hooks/useImageLoader';
 import { usePlateStore } from '../stores/plateStore';
@@ -18,15 +18,19 @@ export function PlateDialog({ onClose }: { onClose: () => void }) {
   const plate = usePlateStore((s) => s.scan);
   const setScan = usePlateStore((s) => s.setScan);
 
-  const pick = async () => {
-    if (loading) return;
+  /** Read one acquisition folder: asked for by `folder`, or by the picker. */
+  const load = useCallback(async (folder?: string) => {
     setError('');
     setBusy(true);
     try {
-      const picked = await chooseFolder();
-      if (picked.cancelled || !picked.path) return;
-      const scanned = await scanPlate(picked.path);
-      setScan(scanned, picked.path);
+      let path = folder;
+      if (!path) {
+        const picked = await chooseFolder();
+        if (picked.cancelled || !picked.path) return;
+        path = picked.path;
+      }
+      const scanned = await scanPlate(path);
+      setScan(scanned, path);
       // Everything that can be loaded starts selected. Unticking a few wells is
       // faster and less error-prone than manually finding every stitched well.
       setSelected(new Set(
@@ -40,7 +44,18 @@ export function PlateDialog({ onClose }: { onClose: () => void }) {
     } finally {
       setBusy(false);
     }
-  };
+  }, [setScan]);
+
+  const pick = () => { if (!loading) void load(); };
+
+  // A folder dropped on the window opens this dialog with it already chosen.
+  const requestedFolder = usePlateStore((s) => s.requestedFolder);
+  const takeRequestedFolder = usePlateStore((s) => s.takeRequestedFolder);
+  useEffect(() => {
+    if (requestedFolder === null || busy || loading) return;
+    const folder = takeRequestedFolder();
+    if (folder) void load(folder);
+  }, [requestedFolder, takeRequestedFolder, load, busy, loading]);
 
   const toggle = (id: string) => {
     if (busy || loading) return;

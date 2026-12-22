@@ -1,10 +1,7 @@
 import { useMemo, useState } from 'react';
 import { useImageStore } from '../stores/imageStore';
-import { scheduleSettingsSave } from '../utils/settingsStore';
-import {
-  buildBulkPlan, bulkValueProblem, describeBulkResult,
-  type BulkChannelValue, type BulkTarget,
-} from '../utils/bulkChannels';
+import { applyRangesToTabs } from '../utils/tabLook';
+import { bulkValueProblem, type BulkChannelValue, type BulkTarget } from '../utils/bulkChannels';
 
 interface Props {
   onClose: () => void;
@@ -23,7 +20,6 @@ export function BulkChannelDialog({ onClose }: Props) {
   const activeImageId = useImageStore((s) => s.activeImageId);
   const activeChannels = useImageStore((s) => s.channels);
   const imageViewStates = useImageStore((s) => s.imageViewStates);
-  const applyChannelRanges = useImageStore((s) => s.applyChannelRanges);
 
   const targets: BulkTarget[] = useMemo(() => imageList.map((item) => ({
     id: item.id,
@@ -81,34 +77,11 @@ export function BulkChannelDialog({ onClose }: Props) {
       setError('適用するファイルを1つ以上チェックしてください。');
       return;
     }
-    const plans = buildBulkPlan(checkedTargets, values);
-    const failed: string[] = [];
-    for (const plan of plans) {
-      if (plan.updates.length === 0) continue;
-      if (!applyChannelRanges(plan.id, plan.updates)) {
-        failed.push(plan.filename);
-        continue;
-      }
-      // The active image is persisted by its own debounced watcher; background
-      // tabs get the same complete-snapshot save the watcher would have sent.
-      if (plan.id !== activeImageId) {
-        const saved = useImageStore.getState().imageViewStates[plan.id];
-        if (saved) {
-          scheduleSettingsSave(plan.id, {
-            channels: saved.channels.map((ch) => ({
-              color: ch.color, min: ch.min, max: ch.max, visible: ch.visible,
-            })),
-            currentZ: saved.currentZ,
-            currentT: saved.currentT,
-            showMIP: saved.showMIP,
-          }, () => {
-            setError((prev) => prev || `${plan.filename}: 表示設定の保存に失敗しました。`);
-          });
-        }
-      }
-    }
-    setResult(describeBulkResult(plans)
-      + (failed.length ? ` ${failed.join('、')} は状態が無く適用できませんでした。` : ''));
+    setResult(applyRangesToTabs(
+      imageList.filter((item) => checked.has(item.id)),
+      values,
+      (message) => setError((prev) => prev || message),
+    ));
   };
 
   return (

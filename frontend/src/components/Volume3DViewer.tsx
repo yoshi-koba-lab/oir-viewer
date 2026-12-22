@@ -1,4 +1,4 @@
-import { useRef, useEffect, useCallback, useState } from 'react';
+import { useRef, useEffect, useCallback, useMemo, useState } from 'react';
 import { adoptIfReoriented } from '../hooks/useImageLoader';
 import * as THREE from 'three';
 import { useImageStore } from '../stores/imageStore';
@@ -20,14 +20,11 @@ import { resetSettings } from '../utils/settingsStore';
 import { stemOf, filenameProblem } from '../utils/paths';
 import { OverwriteConfirm } from './SaveDialog';
 import {
-  SCALEBAR_BLOCK_H,
   drawScalebarAt,
+  exportScalebarPlacement,
   formatUm,
   niceScaleLength,
   planCroppedScalebar,
-  scalebarLabelWidth,
-  scalebarPlacement,
-  type ScalebarPos,
 } from '../utils/scalebar';
 import { ScalebarOverlay } from './ScalebarOverlay';
 import { ScalebarSettings } from './ScalebarSettings';
@@ -61,9 +58,14 @@ import {
 const DEG = Math.PI / 180;
 /** The volume box is built to span 0..1 and is kept centred here. */
 const CENTER = 0.5;
-/** Fixed ray-march sample count. Exposing it as a slider changed nothing a user
- *  could see on these stacks, so it is no longer a control. */
+/** Samples per ray. Exposing it as a slider changed nothing a user could see on
+ *  these stacks, so it is no longer a control. A deep stack is drawn with fewer
+ *  while it is being turned, so that it follows the mouse; a thin one needs
+ *  fewer than either. */
 const RAY_STEPS = 200;
+const RAY_STEPS_MOVING = 64;
+/** The view counts as still this long after its last movement (ms). */
+const SETTLE_MS = 150;
 /** Sentinel for the "Maximum" quality option — resolved against the GPU's limit. */
 const MAX_QUALITY = -1;
 /** The shader samples at most four channels, so only four are ever uploaded. */
@@ -200,37 +202,6 @@ function bytesToBase64(bytes: Uint8Array): string {
 /** Let React paint a completed save phase before starting the next one. */
 const nextPaint = () => new Promise<void>((resolve) => window.setTimeout(resolve, 0));
 
-/** Round to a 1/2/5 × 10ⁿ length so the bar reads as a round number. */
-/**
- * Draw the scale bar into a 2D context, used for both export and preview.
- * The optional image rectangle keeps a letterboxed volume's bar inside the
- * projected source plane; when omitted, the full output canvas is the image.
- */
-function drawScalebar(
-  ctx: CanvasRenderingContext2D,
-  bar: { um: number; px: number },
-  canvasW: number,
-  canvasH: number,
-  color: string,
-  pos: ScalebarPos | null,
-  scale = 1,
-  imageRect?: { x: number; y: number; w: number; h: number },
-) {
-  // Same placement rule as the on-screen overlay, at export resolution, so what
-  // was dragged into place is what gets saved.
-  const rect = imageRect ?? { x: 0, y: 0, w: canvasW, h: canvasH };
-  const p = scalebarPlacement(
-    rect,
-    pos,
-    canvasW,
-    canvasH,
-    Math.max(bar.px * scale, scalebarLabelWidth(bar.um, scale)),
-    SCALEBAR_BLOCK_H * scale,
-    14 * scale,
-  );
-  drawScalebarAt(ctx, p.x, p.baseline, bar.px * scale, bar.um, color, scale);
-}
-
 export function Volume3DViewer() {
   const containerRef = useRef<HTMLDivElement>(null);
   const rootRef = useRef<HTMLDivElement>(null);
@@ -250,6 +221,7 @@ export function Volume3DViewer() {
    * then presents exactly one frame and goes back to sleep.
    */
   const needsRenderRef = useRef(true);
+  const movedAtRef = useRef(-Infinity);
   const invalidate = useCallback(() => { needsRenderRef.current = true; }, []);
   const animIdRef = useRef<number>(0);
 
@@ -344,6 +316,18 @@ export function Volume3DViewer() {
   // CSS bounds of the physically projected source plane. CropOverlay uses
   // this instead of treating the whole (possibly letterboxed) canvas as image.
   const [cropViewportRect, setCropViewportRect] = useState<VolumeViewportRect | null>(null);
+  // The image as the scale bar sees it. One value for the on-screen overlay and
+  // the export: a dragged bar is stored as a fraction of this rectangle, and
+  // reading that fraction against the whole canvas on save put the bar in the
+  // black margin beside a letterboxed image.
+  const scalebarRect = useMemo(() => (cropViewportRect
+    ? {
+      x: cropViewportRect.x,
+      y: cropViewportRect.y,
+      w: cropViewportRect.width,
+      h: cropViewportRect.height,
+    }
+    : undefined), [cropViewportRect]);
   // Mirror of the orbit angles, so they can also be typed in.
   const [angles, setAngles] = useState({
     az: initialCameraRef.current.az,
@@ -752,10 +736,15 @@ export function Volume3DViewer() {
     // Heartbeat loop: presents a frame only when invalidate() was called.
     // Skipped frames cost one boolean check — the GPU stays idle between
     // interactions instead of raymarching an unchanged image at 60-120 Hz.
+    const steps = material.uniforms.uSteps;
     const animate = () => {
       animIdRef.current = requestAnimationFrame(animate);
-      if (!needsRenderRef.current) return;
+      const wanted = performance.now() - movedAtRef.current < SETTLE_MS
+        ? RAY_STEPS_MOVING : RAY_STEPS;
+      const refine = wanted > steps.value;
+      if (!needsRenderRef.current && !refine) return;
       needsRenderRef.current = false;
+      steps.value = wanted;
       renderer.render(scene, camera);
     };
     animate();
@@ -1136,6 +1125,7 @@ export function Volume3DViewer() {
     const dx = e.clientX - lastMouse.current.x;
     const dy = e.clientY - lastMouse.current.y;
     lastMouse.current = { x: e.clientX, y: e.clientY };
+    movedAtRef.current = performance.now();
     applyAngles(orbit.current.az - dx * 0.5, orbit.current.el + dy * 0.5);
   }, [applyAngles]);
 
@@ -1192,6 +1182,7 @@ export function Volume3DViewer() {
     const uVisible = mat.uniforms.uVisible.value as boolean[];
     const prev = uVisible.slice();
     if (mask) mat.uniforms.uVisible.value = mask;
+    mat.uniforms.uSteps.value = RAY_STEPS;
     try {
       renderer.render(scene, cam);
       const glErrors = drainWebGLErrors(gl);
@@ -1263,40 +1254,15 @@ export function Volume3DViewer() {
           exportScale,
           scalebarUm,
         );
-        // A manually dragged bar is stored as a fraction of the full frame.
-        // Rebase it into the crop when it remains inside the selected area;
-        // otherwise fall back to the documented lower-left default.
-        const fullFx = scalebarPos?.fx ?? -1;
-        const fullFy = scalebarPos?.fy ?? -1;
-        const cropFx = crop.width > 0
-          ? (fullFx * w - crop.x) / crop.width
-          : -1;
-        const cropFy = crop.height > 0
-          ? (fullFy * h - crop.y) / crop.height
-          : -1;
-        const croppedScalebarPos = scalebarPos
-          && cropFx >= 0 && cropFx <= 1 && cropFy >= 0 && cropFy <= 1
-          ? { fx: cropFx, fy: cropFy }
-          : null;
-        drawScalebar(
-          outputCtx,
-          croppedBar,
-          crop.width,
-          crop.height,
-          scalebarColor,
-          // The selected image is the output coordinate system.  A saved bar
-          // position outside it cannot be represented safely, so use the
-          // documented default inside the crop in that case.
-          croppedScalebarPos,
-          exportScale,
-          displayFitted && cropViewportRect
-            ? {
-              x: cropViewportRect.x * exportScale,
-              y: cropViewportRect.y * exportScale,
-              w: cropViewportRect.width * exportScale,
-              h: cropViewportRect.height * exportScale,
-            }
-            : undefined,
+        // The frame read back is always the whole canvas: a crop is applied by
+        // the shader and camera, never by cutting the frame. So the on-screen
+        // rectangle, scaled, is the image in the output too.
+        const at = exportScalebarPlacement(
+          scalebarRect, scalebarPos, croppedBar, crop.width, crop.height, exportScale, crop,
+        );
+        drawScalebarAt(
+          outputCtx, at.x, at.baseline, croppedBar.px * exportScale, croppedBar.um,
+          scalebarColor, exportScale,
         );
       }
       const bytes = new Uint8Array(outputCtx.getImageData(0, 0, crop.width, crop.height).data.buffer);
@@ -1308,7 +1274,7 @@ export function Volume3DViewer() {
     }
   }, [
     hasPhysicalScale, loadedVolumeIsCurrent, saveIncludeScalebar,
-    cropViewportRect, scalebar, scalebarColor, scalebarPos, scalebarUm,
+    scalebarRect, scalebar, scalebarColor, scalebarPos, scalebarUm,
     invalidate,
   ]);
 
@@ -1528,6 +1494,7 @@ export function Volume3DViewer() {
       if (cropPanelOpen) return;
       orbit.current.zoomPercent *= e.deltaY > 0 ? 1 / 1.1 : 1 / 0.9;
       setZoomDraft(null);
+      movedAtRef.current = performance.now();
       updateCamera();
     };
     el.addEventListener('wheel', onWheel, { passive: false });
@@ -1636,6 +1603,8 @@ export function Volume3DViewer() {
     ? 512
     : resolution > 384 ? 384 : resolution > 256 ? 256 : 128;
   const canSaveVolume = loadedVolumeIsCurrent();
+  const hiddenIn3D = channels.flatMap((ch, i) => (i >= MAX_TEX_CHANNELS && ch.visible
+    ? [metadata.channel_names[i] || `CH${i + 1}`] : []));
 
   return (
     <div ref={rootRef} className="relative flex-1 overflow-hidden bg-black">
@@ -1660,14 +1629,7 @@ export function Volume3DViewer() {
         <ScalebarOverlay
           metrics={scalebar}
           pad={14}
-          renderedRect={cropViewportRect
-            ? {
-              x: cropViewportRect.x,
-              y: cropViewportRect.y,
-              w: cropViewportRect.width,
-              h: cropViewportRect.height,
-            }
-            : undefined}
+          renderedRect={scalebarRect}
         />
         {cropPanelOpen && (
           <CropOverlay
@@ -1723,7 +1685,7 @@ export function Volume3DViewer() {
       )}
 
       {/* 3D Controls Panel */}
-      <div data-3d-controls className="absolute top-12 right-2 max-h-[calc(100%-3.5rem)] overflow-y-auto bg-black/70 rounded-lg p-3 flex flex-col gap-2 text-xs text-white/80 w-[230px]">
+      <div data-3d-controls className="absolute top-2 right-2 max-h-[calc(100%-1rem)] overflow-y-auto overflow-x-hidden bg-black/70 rounded-lg p-3 flex flex-col gap-2 text-xs text-white/80 w-[230px]">
         <div className="font-bold text-white text-center mb-1">3D Controls</div>
 
         {/* Resolution */}
@@ -1735,7 +1697,7 @@ export function Volume3DViewer() {
               if (saveGuardRef.current.isLocked) return;
               setResolution(Number(e.target.value));
             }}
-            className="flex-1 bg-black/60 border border-white/20 rounded px-1 py-0.5 text-xs"
+            className="flex-1 min-w-0 bg-black/60 border border-white/20 rounded px-1 py-0.5 text-xs"
           >
             <option value={128}>Low (128)</option>
             <option value={256}>Medium (256)</option>
@@ -1745,9 +1707,11 @@ export function Volume3DViewer() {
           </select>
         </div>
 
-        {metadata.num_channels > MAX_TEX_CHANNELS && (
+        {/* Only when something shown in 2D is missing here. A transmitted 5th
+            channel that is switched off is not missing from anything. */}
+        {hiddenIn3D.length > 0 && (
           <p className="rounded border border-amber-500/50 bg-amber-500/10 p-2 text-[10px] leading-relaxed text-amber-200">
-            3D表示は先頭4チャンネルまでです。5番目以降は3Dに表示されないため、2Dに切り替えて確認してください。
+            表示中の{hiddenIn3D.join('・')}は3Dには出ません（3Dは先頭4チャンネルまで）。
           </p>
         )}
 
@@ -1948,7 +1912,7 @@ export function Volume3DViewer() {
             <select
               value={saveFormat}
               onChange={(e) => setSaveFormat(e.target.value as 'png' | 'tiff')}
-              className="flex-1 bg-black/60 border border-white/20 rounded px-1 py-0.5 text-xs"
+              className="flex-1 min-w-0 bg-black/60 border border-white/20 rounded px-1 py-0.5 text-xs"
             >
               <option value="png">PNG</option>
               <option value="tiff">TIFF</option>

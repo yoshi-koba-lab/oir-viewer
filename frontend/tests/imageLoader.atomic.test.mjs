@@ -293,7 +293,7 @@ test('a whole-image open reports only verified milestones and paints 100 before 
   );
   const channelReset = channelSource.slice(
     channelSource.indexOf("{viewMode === '2d' && ("),
-    channelSource.indexOf("{viewMode === '3d' &&"),
+    channelSource.indexOf("{(viewMode === '3d' ?"),
   );
   assert.match(imageLoading, /2D表示を準備中/);
   assert.match(imageLoading, /2D表示の準備完了/);

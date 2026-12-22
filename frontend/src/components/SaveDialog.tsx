@@ -1,5 +1,5 @@
 import { useState, useEffect, useRef } from 'react';
-import { useImageStore } from '../stores/imageStore';
+import { shownChannels, useImageStore } from '../stores/imageStore';
 import {
   cropOwnerMatchesMetadata,
   useViewStore,
@@ -10,7 +10,7 @@ import {
   saveImages, chooseFolder, OverwriteConflict,
   type ExportJobProgress, type SaveRequest,
 } from '../utils/api';
-import { dirnameOf, stemOf, filenameProblem } from '../utils/paths';
+import { defaultOutputDir, stemOf, filenameProblem } from '../utils/paths';
 import {
   SAVE_SCALEBAR_SIZE_DEFAULT, SAVE_SCALEBAR_SIZE_MAX, SAVE_SCALEBAR_SIZE_MIN,
   defaultSaveScalebarUm, hexToRgb, saveScalebarPreview,
@@ -103,19 +103,12 @@ export function SaveDialog({ open, onClose }: Props) {
   // Reset selections when dialog opens
   useEffect(() => {
     if (!open || !metadata) return;
-    setSelectedChannels(new Set(Array.from({ length: metadata.num_channels }, (_, i) => i)));
+    // As on screen: a channel switched off there must not come back in the merge.
+    setSelectedChannels(new Set(shownChannels(channels)));
     setSelectedImages(new Set(activeId ? [activeId] : []));
-    // Default output dir to source file's directory.
-    //
-    // Both separators: a Windows path has no forward slash at all, so stripping
-    // only after "/" left the whole path including the filename, and the
-    // default output folder was a folder that did not exist.
-    if (metadata.source_path) {
-      const dir = dirnameOf(metadata.source_path);
-      if (dir && !dir.startsWith('/tmp') && !dir.startsWith('/private/var') && !dir.startsWith('/private/tmp')) {
-        setOutputDir(dir);
-      }
-    }
+    // Beside the original. Set every time, so a folder chosen for one image is
+    // not silently reused for the next.
+    setOutputDir(defaultOutputDir(metadata) || '~/Desktop');
     setBaseName(stemOf(metadata.filename));
     setZMode('range');
     setZFrom(1);
@@ -415,7 +408,7 @@ export function SaveDialog({ open, onClose }: Props) {
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60">
-      <div className="relative bg-[var(--bg-secondary)] border border-[var(--border)] rounded-lg p-5 w-[560px] max-h-[90vh] overflow-y-auto shadow-xl">
+      <div role="dialog" aria-modal="true" aria-label="Save Image As" className="relative bg-[var(--bg-secondary)] border border-[var(--border)] rounded-lg p-5 w-[560px] max-h-[90vh] overflow-y-auto shadow-xl">
         <h3 className="text-sm font-bold mb-4 text-[var(--text-primary)]">Save Image As</h3>
         {cropRect && cropCurrent ? (
           <p className="-mt-2 mb-3 rounded border border-emerald-500/40 bg-emerald-500/10 px-2 py-1 text-[10px] leading-relaxed text-emerald-200">
@@ -875,12 +868,13 @@ export function OverwriteConfirm({
   onConfirm: () => void;
 }) {
   return (
-    <div className="fixed inset-0 z-[60] flex items-center justify-center bg-black/70 p-6"
+    <div role="alertdialog" aria-modal="true" aria-labelledby="overwrite-title"
+         className="fixed inset-0 z-[60] flex items-center justify-center bg-black/70 p-6"
          onClick={onCancel}>
       <div className="bg-[var(--bg-secondary)] border border-[var(--border)] rounded-lg
                       p-5 w-[460px] shadow-2xl"
            onClick={(e) => e.stopPropagation()}>
-        <h3 className="text-sm font-bold mb-2">同じ名前のファイルがあります</h3>
+        <h3 id="overwrite-title" className="text-sm font-bold mb-2">同じ名前のファイルがあります</h3>
         <p className="text-xs text-[var(--text-secondary)] mb-3 leading-relaxed">
           {conflict.count} 個のファイルを<strong className="text-red-400">上書き</strong>します。
           元のファイルは戻せません。
@@ -914,7 +908,7 @@ export function OverwriteConfirm({
   );
 }
 
-function Section({ title, children }: { title: string; children: React.ReactNode }) {
+export function Section({ title, children }: { title: string; children: React.ReactNode }) {
   return (
     <div className="mb-4">
       <h4 className="text-[11px] font-semibold text-[var(--text-secondary)] uppercase tracking-wider mb-2">

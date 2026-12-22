@@ -1,6 +1,7 @@
 import { useRef, useEffect, useCallback, useMemo, useState } from 'react';
 import { useImageStore, type ChannelState } from '../stores/imageStore';
 import { useViewStore } from '../stores/viewStore';
+import { compositeCanvas } from '../utils/composite';
 import { scalebarMetrics } from '../utils/scalebar';
 import { ScalebarOverlay } from './ScalebarOverlay';
 
@@ -80,29 +81,9 @@ function SplitPanel({
   const scalebarUm = useViewStore((s) => s.scalebarUm);
 
   // Colourise this channel once per data/contrast change — not on every pan/zoom.
-  const composite = useMemo(() => {
-    if (!channelState.data) return null;
-    const { width, height } = metadata;
-    const offscreen = new OffscreenCanvas(width, height);
-    const offCtx = offscreen.getContext('2d');
-    if (!offCtx) return null;
-    const imageData = offCtx.createImageData(width, height);
-    const pixels = imageData.data;
-    const [r, g, b] = channelState.color;
-    const range = channelState.max - channelState.min;
-    const invRange = range > 0 ? 1 / range : 0;
-
-    for (let i = 0; i < width * height; i++) {
-      const norm = Math.min(1, Math.max(0, (channelState.data[i] - channelState.min) * invRange));
-      const idx = i * 4;
-      pixels[idx] = norm * r;
-      pixels[idx + 1] = norm * g;
-      pixels[idx + 2] = norm * b;
-      pixels[idx + 3] = 255;
-    }
-    offCtx.putImageData(imageData, 0, 0);
-    return offscreen;
-  }, [channelState, metadata]);
+  const composite = useMemo(() => (channelState.data
+    ? compositeCanvas([channelState], metadata.width, metadata.height)
+    : null), [channelState, metadata]);
 
   const drawTick = useRedrawOnResize(canvasRef);
 
@@ -161,32 +142,10 @@ function MergePanel({
   const scalebarUm = useViewStore((s) => s.scalebarUm);
 
   // Additive merge of all visible channels, cached like the single-channel panels.
-  const composite = useMemo(() => {
-    const { width, height } = metadata;
-    const offscreen = new OffscreenCanvas(width, height);
-    const offCtx = offscreen.getContext('2d');
-    if (!offCtx) return null;
-    const imageData = offCtx.createImageData(width, height);
-    const pixels = imageData.data;
-
-    for (const ch of channels) {
-      if (!ch.visible || !ch.data) continue;
-      const [r, g, b] = ch.color;
-      const range = ch.max - ch.min;
-      const invRange = range > 0 ? 1 / range : 0;
-
-      for (let i = 0; i < width * height; i++) {
-        const norm = Math.min(1, Math.max(0, (ch.data[i] - ch.min) * invRange));
-        const idx = i * 4;
-        pixels[idx] = Math.min(255, pixels[idx] + norm * r);
-        pixels[idx + 1] = Math.min(255, pixels[idx + 1] + norm * g);
-        pixels[idx + 2] = Math.min(255, pixels[idx + 2] + norm * b);
-        pixels[idx + 3] = 255;
-      }
-    }
-    offCtx.putImageData(imageData, 0, 0);
-    return offscreen;
-  }, [channels, metadata]);
+  const composite = useMemo(
+    () => compositeCanvas(channels, metadata.width, metadata.height),
+    [channels, metadata],
+  );
 
   const drawTick = useRedrawOnResize(canvasRef);
 
